@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly mcauto update check for %i
+
+[Timer]
+# 每周一凌晨 4:30 更新一次，第一次触发在开机 10 分钟后
+OnCalendar=Mon *-*-* 04:30:00
+RandomizedDelaySec=30m
+Persistent=true
+Unit=mcauto-update@%i.service
+
+[Install]
+WantedBy=timers.target
