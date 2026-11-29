@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcauto"
+version = "1.8.0"
+description = "Minecraft 整合包/服务端自动化：一条命令装到 VPS 或 Windows Server，带面板、托管、体检、内网穿透"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = []
+authors = [{ name = "mcauto" }]
+keywords = ["minecraft", "modrinth", "modpack", "server", "paper", "fabric", "neoforge"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Environment :: Console",
+  "Topic :: Games/Entertainment",
+  "Operating System :: OS Independent",
+]
+dependencies = [
+  "certifi>=2023.7.22",
+]
+
+[project.optional-dependencies]
+web = ["fastapi>=0.110", "uvicorn>=0.27"]
+
+[project.scripts]
+mcauto = "mcauto.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/woduofen-cloud/mcauto"
+Releases = "https://github.com/woduofen-cloud/mcauto/releases"
+Issues = "https://github.com/woduofen-cloud/mcauto/issues"
+
+[tool.setuptools]
+packages = ["mcauto"]
