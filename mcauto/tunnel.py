@@ -245,7 +245,9 @@ def _uptime_days() -> float:
 def lan_ip() -> str:
     """本机对内网地址。文档模式下给一个中性值，避免截出真实网段。"""
     if _docs():
-        return "192.168.1.10"
+        # 192.0.2.0/24 是 RFC 5737 的 TEST-NET-1，专门留给文档/示例用。
+        # 早先这里给的是 192.168.1.10——看着像真的家用网段，读者分不清是不是作者的地址。
+        return "192.0.2.10"
     """拿本机内网地址。连一个不存在的地址不会真发包，但内核会把出口地址填好。"""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -281,7 +283,11 @@ def public_ip() -> str:
 
 def detect(*, probe_public: bool = True) -> dict[str, Any]:
     """判断这台机器是云服务器还是自己电脑，并把依据列出来。"""
-    model = _windows_model() if IS_WINDOWS else _linux_dmi()
+    docs = _docs()
+    # 文档模式下型号、主机名都要换掉：截图上"主机名 XT-xxxx + 主板型号"这两项凑起来
+    # 足够定位到具体某一台机器，跟功能演示毫无关系。
+    model = "台式机主板（文档模式已隐去型号）" if docs else (
+        _windows_model() if IS_WINDOWS else _linux_dmi())
     low = model.lower()
     hits = [h for h in _VIRTUAL_HINTS if h in low]
     up = _uptime_days()
@@ -313,7 +319,7 @@ def detect(*, probe_public: bool = True) -> dict[str, Any]:
         "uptime_days": round(up, 2),
         "lan_ip": lan_ip(),
         "public_ip": public_ip() if probe_public else "",
-        "hostname": socket.gethostname(),
+        "hostname": "demo-server" if docs else socket.gethostname(),
         "os": f"{os.name} {sys.platform}",
     }
 
