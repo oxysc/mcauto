@@ -1,0 +1,26 @@
+[Unit]
+Description=mcauto Minecraft server (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+User=mc
+Group=mc
+WorkingDirectory=/srv/mcauto
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=MCAUTO_HOME=/srv/mcauto
+ExecStart=/usr/local/bin/mcauto start %i --no-wait
+ExecStop=/usr/local/bin/mcauto stop %i
+PIDFile=/srv/mcauto/servers/%i/mcauto.pid
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=600
+TimeoutStopSec=120
+# 只读系统目录，给服务器自己留出工作目录
+ProtectSystem=full
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
