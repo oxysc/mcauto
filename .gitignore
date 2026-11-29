@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# 运行时产物（别把数据目录提交进来）
+config.json
+servers/
+backups/
+logs/
+exports/
+imports/
+*.log
+*.jar
+*.mrpack
+*.zip
+
+# 截图/调试用的临时脚本从来不进仓库
+_*.py
+_*/
+ui-shots/
+*.png.bak
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
