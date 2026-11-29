@@ -1,0 +1,20 @@
+[Unit]
+Description=mcauto auto-update %i to the latest modpack version
+Documentation=https://github.com/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=mc
+Group=mc
+WorkingDirectory=/srv/mcauto
+# 只在该实例处于停止状态时才适合直接更新；服务器在线时 mcauto update 也能跑，
+# 但新加入的 mod 要重启才生效，所以这里先停、更新、再起，保证不留半新半旧的实例。
+ExecStartPre=-/usr/local/bin/mcauto stop %i
+ExecStart=/usr/local/bin/mcauto update %i --accept-eula
+ExecStartPost=-/usr/local/bin/mcauto start %i
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=multi-user.target
