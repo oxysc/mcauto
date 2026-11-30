@@ -278,9 +278,15 @@ class Supervisor:
                     backup_mod.create(inst, policy=pol, log=self._log_for(name), reason=why)
                 except Exception as exc:  # noqa: BLE001
                     self.log("error", name, f"重启前备份失败（继续重启）：{exc}")
-            inst.stop(timeout=90, echo=False)
+            # mark=False：这次停止是守护进程自己发起的，不算"用户要停"
+            inst.stop(timeout=90, echo=False, mark=False)
             self._was_running[name] = False
             time.sleep(1.5)
+            # 这 1.5 秒里用户可能正好按了停止。不查这一下就会出现
+            # "我点了停止，它却又自己起来了" —— 用户视角就是"停止和自动重启在打架"。
+            if self._marked_stopped(inst):
+                self.log("info", name, f"{why}：期间收到手动停止，已取消这次重启")
+                return
             self.log("restart", name, f"{why}：重启")
             inst.start(wait_ready=False, echo=False, accept_eula=False)
             self._was_running[name] = True
