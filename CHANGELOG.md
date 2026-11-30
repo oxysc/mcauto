@@ -1,3 +1,21 @@
+## v1.20.0 — 自动更新走通，README 与截图重做
+
+### 自动更新真的能用
+- 面板启动后在后台问一次 GitHub Releases（6 小时缓存，不挡首屏）。
+- 策略 `auto_update` 落进 `config.json`：`off` / `notify`（默认）/ `download`，可用 `POST /api/update/policy` 改。
+- 客户端「设置 → 关于与更新」从"只能看"变成能操作：`检查更新`、`下载并准备安装`。
+- 下载落到 `.mcauto-update/`，并在包目录生成 `apply-update.cmd`：Windows 换不掉正在运行的 exe，所以必须"关掉再双击"。
+- `GET /api/update` 现在把 `auto_update` 一起返回，界面不用再猜当前策略。
+
+### 修掉的三个真问题
+- 面板 `/api/datadir`、`/api/memory/balloon` 一直 500：handler 里把 `settings` 当函数调（在 `create_app` 里它是实例），且 `memory` 模块没导入。
+- `fastapi` 的 `Body` 没导入 → 一加带 body 的 POST 路由就 `NameError`，整个面板起不来。
+- 启动探测插到了多行 `def serve(` 签名中间 → 语法错误；改到 `create_app` 里 `settings` 就绪之后。
+
+### 文档与截图重做
+- README 重排：一句话定位 → 30 秒上手 → 界面一览（双列图）→ 逐功能 → 命令表 → 原理 → 限制 → FAQ。
+- 12 张截图全部用 v1.20.0 原生客户端重拍（1180 宽，控制台/工具/设置/整合包/玩家/插件/托管/发现/任务/信息/一键开服/侧栏收起）。
+
 ## v1.19.0 — 数据目录能搬、气球能调、Windows 也能跑 Geekbench、侧栏会躲
 
 这一版四件事，都围绕"把它当成一台服务器在管"：
