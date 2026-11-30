@@ -18,13 +18,14 @@ import signal
 import string
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import rcon
+from . import crash, rcon
 from .config import Settings, safe_name
 from .loaders import Launcher
 
@@ -214,6 +215,59 @@ def random_password(length: int = 16) -> str:
     return "".join(random.SystemRandom().choice(alphabet) for _ in range(length))
 
 
+def _free_port(start: int, *, span: int = 200) -> int:
+    """从 ``start`` 往后找第一个空着的本机端口（TCP 连得上就是被占）。
+
+    只用来给"端口被占用"那个诊断收尾，所以不追求严谨：连不上就算空。
+    """
+    import socket
+
+    for port in range(start, min(start + span, 65535)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.2)
+            try:
+                if sock.connect_ex(("127.0.0.1", port)) != 0:
+                    return port
+            except OSError:
+                return port
+    return start
+
+
+def _phys_mb() -> int | None:
+    """物理内存（MB）。诊断"堆是不是给得太大"要用，拿不到就算了。"""
+    try:
+        from . import stats as stats_mod
+
+        total = stats_mod.system_stats().mem_total_mb
+        return int(total) if total else None
+    except Exception:  # noqa: BLE001 - 诊断功能不该反过来把启动搞坏
+        return None
+
+
+def _spawn_watcher(inst: "Instance", proc: "subprocess.Popen[bytes]", offset: int) -> None:
+    """后台盯着刚起的这个进程：它要是很快退出，就把失败原因判出来存到实例上。
+
+    超时（还活着）就安静退出——正常运行的服务器不该被这个线程碰。
+    用户手动停止会留 ``mcauto.stopped`` 标记，那种退出不叫崩溃，跳过。
+    """
+
+    def run() -> None:
+        try:
+            proc.wait(timeout=180)
+        except subprocess.TimeoutExpired:
+            return
+        except Exception:  # noqa: BLE001
+            return
+        if inst.stop_marker.exists():
+            return
+        try:
+            inst.explain_failure(offset)
+        except Exception:  # noqa: BLE001 - 诊断自己出错不能连累别的
+            return
+
+    threading.Thread(target=run, name=f"mcauto-watch-{inst.meta.name}", daemon=True).start()
+
+
 # ---------------------------------------------------------------- 实例
 
 
@@ -229,6 +283,9 @@ class InstanceMeta:
     loader_version: str = ""
     java: str = ""
     memory: str = "4G"
+    # 堆模式：pinned = -Xms == -Xmx（Aikar 建议，TPS 稳、内存不还）；
+    # elastic = -Xms 只给 25%，空闲时 G1 把 region 还给系统。见 memory.py。
+    memory_mode: str = "pinned"
     port: int = 25565
     rcon_port: int = 25575
     rcon_password: str = ""
@@ -242,6 +299,9 @@ class InstanceMeta:
     # 而且 token 之类的东西不该塞进全局 config.json 到处飘。
     tunnel: dict[str, Any] = field(default_factory=dict)
     launcher: dict[str, Any] = field(default_factory=dict)
+    # 上一次启动失败的原因（crash.py 认出来的），面板的"上次启动失败"卡片读它。
+    # 存下来的理由：进程退出的瞬间日志还在，但用户往往是过一会儿才回来看。
+    last_crash: dict[str, Any] = field(default_factory=dict)
     created: str = field(default_factory=_now)
     updated: str = field(default_factory=_now)
 
@@ -462,6 +522,7 @@ class Instance:
         wait_ready: bool = True,
         ready_timeout: float = 300.0,
         echo: bool = True,
+        watch: bool = False,
     ) -> int:
         if self.running:
             raise RuntimeError(f"{self.meta.name} 已经在运行 (pid {self.pid()})")
@@ -519,6 +580,11 @@ class Instance:
         )
         self.pid_path.write_text(str(proc.pid), encoding="utf-8")
 
+        if watch and not foreground:
+            # 面板点"启动"是**不等**的（HTTP 不能卡几十秒），所以失败原因只能
+            # 在后台盯出来，写进 meta.last_crash 让前端轮询取。
+            _spawn_watcher(self, proc, start_offset)
+
         if wait_ready and not foreground:
             self.wait_ready(timeout=ready_timeout, echo=echo, since=start_offset)
         return proc.pid
@@ -536,18 +602,121 @@ class Instance:
         seen = since
         while time.monotonic() < deadline:
             if not self.running:
-                raise RuntimeError(f"{self.meta.name} 启动过程中退出了，看日志: {self.console_log}")
+                raise self.explain_failure(seen)
             seen, tail = self._read_console_since(seen)
             if tail:
                 if echo:
                     for line in tail.splitlines()[-40:]:
                         print(f"    | {line}")
                 if READY_RE.search(tail):
+                    if self.meta.last_crash:
+                        # 这次起来了，上次的失败记录就过期了
+                        self.meta.last_crash = {}
+                        self.save()
                     return True
             time.sleep(0.5)
         if echo:
             print(f"  [warn] 等了 {timeout:.0f}s 还没看到启动完成标记，可能仍在加载")
         return False
+
+    def explain_failure(self, since: int = 0, *, save: bool = True) -> RuntimeError:
+        """读本次启动的日志、认出失败原因、落到实例上，返回带诊断的异常。
+
+        为什么在这里做而不是在 CLI/面板里：崩溃可能发生在三个入口——命令行、
+        面板点启动、守护进程自己拉起（没人看屏幕）。诊断结果存进
+        ``mcauto.json`` 的 ``last_crash``，之后谁来看都能复现这段结论；
+        同时写一份 ``logs/mcauto-crash.txt``，方便直接发给别人。
+        """
+        if since:
+            _, body = self._read_console_since(since)
+        else:
+            body = self._read_console()
+        if not body.strip():
+            body = "\n".join(self.tail(200))
+        diag = crash.analyse(body, memory=self.meta.memory, phys_mb=_phys_mb())
+        lines = body.splitlines()[-40:] if body else []
+        self.meta.last_crash = {"at": _now(), "diagnosis": diag, "tail": lines}
+        if save:
+            self.save()
+        text = crash.render(diag, tail=lines[-12:])
+
+        # 记到实例自己的 logs 里：控制台日志会被轮转，这份不会
+        try:
+            note = self.path / "logs" / "mcauto-crash.txt"
+            note.parent.mkdir(parents=True, exist_ok=True)
+            note.write_text(f"===== {_now()} =====\n{text}\n", encoding="utf-8")
+        except OSError:
+            pass
+        return RuntimeError(
+            f"{self.meta.name} 启动过程中退出了。\n{text}\n（完整日志：{self.console_log}）"
+        )
+
+    def crash_check(self) -> dict[str, Any]:
+        """不写盘地"现在就查一次"：面板上点「重新检测」走这里。"""
+        body = self._read_console()
+        diag = crash.analyse(body, memory=self.meta.memory, phys_mb=_phys_mb())
+        return {
+            "at": _now(),
+            "diagnosis": diag,
+            "tail": body.splitlines()[-40:] if body else [],
+            "saved": self.meta.last_crash,
+        }
+
+    def apply_fix(self, kind: str) -> tuple[bool, str]:
+        """按下诊断给的"一键修"。返回 (有没有改动, 给人看的一句话)。
+
+        只做确定性的动作：改配置、换端口、装 Java。**不**自动删存档、不自动
+        动 mod —— 那些一步错就是数据事故，得人来点。
+        """
+        if kind == "memory":
+            old = self.meta.memory
+            suggest = self.meta.memory
+            diag = (self.meta.last_crash or {}).get("diagnosis") or {}
+            if diag.get("suggest"):
+                suggest = diag["suggest"]
+            try:
+                self.meta.memory = crash.normalize_memory(suggest)
+            except crash.HeapError:
+                self.meta.memory = "5G"
+            self.save()
+            return True, f"堆内存 {old} → {self.meta.memory}（单位写全了）"
+        if kind == "eula":
+            self.meta.eula_accepted = True
+            self.prepare_files(accept_eula=True)
+            self.save()
+            return True, "已同意 EULA（eula.txt 写成 true，并记进 mcauto.json）"
+        if kind == "port":
+            old = self.meta.port
+            port = _free_port(old)
+            if port == old:
+                return False, f"{old} 现在是空的，端口不是失败原因"
+            self.meta.port = port
+            self.meta.rcon_port = _free_port(port + 10)
+            self.meta.rcon_password = self.meta.rcon_password or random_password()
+            self.prepare_files()
+            self.save()
+            return True, f"端口 {old} → {port}（RCON 跟着换成 {self.meta.rcon_port}）"
+        if kind == "jvm_default":
+            from .loaders import DEFAULT_JVM_FLAGS
+
+            launcher = dict(self.meta.launcher)
+            before = len(launcher.get("jvm_flags") or [])
+            launcher["jvm_flags"] = list(DEFAULT_JVM_FLAGS)
+            self.meta.launcher = launcher
+            self.save()
+            return True, (
+                f"JVM 参数 {before} 条 → 内置 Aikar 那套 {len(DEFAULT_JVM_FLAGS)} 条"
+                "（自己加的优化参数需要重新加回来）"
+            )
+        if kind == "java":
+            from . import java as java_mod
+
+            want = java_mod.required_java(self.meta.minecraft)
+            self.meta.java = ""
+            exe = self.fix_java(log=lambda _m: None)
+            self.save()
+            return True, f"换成 Java {want}: {exe}"
+        return False, f"不认识的修法 {kind!r}"
 
     def stop(self, *, timeout: float = 90.0, echo: bool = True, mark: bool = True) -> bool:
         """停服务器。
