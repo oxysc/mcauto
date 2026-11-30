@@ -50,11 +50,70 @@ MOJANG_MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.js
 ADOPTIUM_BINARY = "https://api.adoptium.net/v3/binary/latest"
 
 
+POINTER_NAME = "location.json"
+
+
+def pointer_path() -> Path:
+    """指向真实数据目录的"便签"。
+
+    数据目录可以被用户改到别的盘（``mcauto datadir D:\\mcauto``）。改动写在这张便签里，
+    便签本身永远待在 ``~/.mcauto``——它太小、太关键，不能跟着数据一起搬走。
+    """
+    return Path.home() / ".mcauto" / POINTER_NAME
+
+
 def app_dir() -> Path:
     env = os.environ.get("MCAUTO_HOME")
     if env:
         return Path(env).expanduser().resolve()
+    pointer = pointer_path()
+    if pointer.is_file():
+        try:
+            raw = json.loads(pointer.read_text(encoding="utf-8"))
+            hop = str(raw.get("data_dir") or "").strip()
+            if hop:
+                return Path(hop).expanduser().resolve()
+        except (ValueError, OSError):
+            pass
     return Path.home() / ".mcauto"
+
+
+def set_data_dir(path: str | Path, *, move: bool = False, log=print) -> dict:
+    """把数据目录改到 ``path``，可选把现有数据搬过去。
+
+    先搬数据再改便签：中途失败时旧目录还在、便签也没动，下次启动还是老样子——
+    比"便签改了但数据没搬"安全得多。
+    """
+    import shutil
+
+    target = Path(path).expanduser().resolve()
+    current = app_dir()
+    if target == current:
+        return {"ok": True, "data_dir": str(target), "moved": [], "same": True}
+    target.mkdir(parents=True, exist_ok=True)
+    moved: list[str] = []
+    if move and current.is_dir():
+        for name in ("servers", "cache", "jdk", "backups"):
+            src = current / name
+            if not src.is_dir():
+                continue
+            dst = target / name
+            if dst.exists():
+                raise RuntimeError(f"目标里已经有 {name}/ 了，先清理再迁移（{dst}）")
+            log(f"搬 {name}/ …")
+            shutil.move(str(src), str(dst))
+            moved.append(name)
+        for extra in ("host.log", "supervisor.paused"):
+            src = current / extra
+            if src.is_file():
+                shutil.copy2(src, target / extra)
+    pointer = pointer_path()
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(
+        json.dumps({"data_dir": str(target)}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return {"ok": True, "data_dir": str(target), "moved": moved, "from": str(current)}
 
 
 @dataclass
