@@ -1379,8 +1379,13 @@ fn http_get(path: &str) -> Result<(u16, String), String> {
 }
 
 fn http_post_json(path: &str, body: &str) -> Result<(u16, String), String> {
+    http_post_json_timeout(path, body, 180)
+}
+
+/// 同 `http_post_json`，但能指定超时。关窗时用短超时，别让人对着关不掉的窗口发呆。
+fn http_post_json_timeout(path: &str, body: &str, secs: u64) -> Result<(u16, String), String> {
     let mut stream = TcpStream::connect("127.0.0.1:8413").map_err(|e| format!("连不上面板：{e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(secs)));
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8413\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -3461,16 +3466,15 @@ fn run_launch(shared: Arc<Mutex<Shared>>, waker: Waker, mode: String) {
 /// 关窗时把服务器停干净：先 POST /api/stop-all，再 POST /api/shutdown 让面板自己退出。
 /// 都在后台线程里做，窗口该关就关，不阻塞 UI。
 fn shutdown_everything() {
-    thread::spawn(|| {
-        match http_post_json("/api/stop-all", "{}") {
-            Ok((code, _)) => eprintln!("[client] 关窗停服：stop-all HTTP {code}"),
-            Err(e) => eprintln!("[client] 关窗停服失败：{e}"),
-        }
-        match http_post_json("/api/shutdown", "{}") {
-            Ok((code, _)) => eprintln!("[client] 面板退出：HTTP {code}"),
-            Err(e) => eprintln!("[client] 面板退出失败：{e}"),
-        }
-    });
+    // 必须同步：窗口一关进程就没了，后台线程会被一起干掉，请求根本发不出去。
+    match http_post_json_timeout("/api/stop-all", "{}", 25) {
+        Ok((code, _)) => eprintln!("[client] 关窗停服：stop-all HTTP {code}"),
+        Err(e) => eprintln!("[client] 关窗停服失败：{e}"),
+    }
+    match http_post_json_timeout("/api/shutdown", "{}", 6) {
+        Ok((code, _)) => eprintln!("[client] 面板退出：HTTP {code}"),
+        Err(e) => eprintln!("[client] 面板退出失败：{e}"),
+    }
 }
 
 /// 盯着 `launch.requested` 的小线程：按钮只写一个字符串，真正的活在它这儿干。
