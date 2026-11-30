@@ -38,10 +38,10 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.16.0";
+const VERSION: &str = "1.17.0";
 
 const SIDEBAR_W: f32 = 236.0;
-const RAIL_W: f32 = 92.0;
+const RAIL_W: f32 = 134.0;
 
 const TOPBAR_H: f32 = 56.0;
 const TABS_H: f32 = 38.0;
@@ -84,7 +84,7 @@ struct System {
     host: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Shared {
     servers: Vec<Server>,
     logs: Vec<String>,
@@ -97,10 +97,46 @@ struct Shared {
     pending: Option<(String, Action)>,
     /// 动作结果（成功/失败一句话）
     notice: Option<String>,
+    /// 一键开服的实时状态（合并进同一个 exe 之后，客户端自己拉起 Python 流程）
+    launch: Launch,
     /// 当前页签要用到的 JSON（键见 tab_fetches 的第一列）。
     /// 界面只读快照，所以这里也得跟着 stamp 一起复制。
     pages: HashMap<String, Value>,
 }
+
+/// 一键开服的进度。客户端第一次启动、或者面板连不上时，会自己把
+/// `python -m mcauto.launcher --format tsv` 拉起来，把八个阶段画在窗口里。
+#[derive(Clone, Default)]
+struct Launch {
+    /// 要不要显示这个覆盖层
+    open: bool,
+    /// 正在跑
+    busy: bool,
+    /// 用户点了"离线/在线"之后写这里，后台线程取走
+    requested: Option<String>,
+    /// 已跑完的阶段：(id, 状态, 详情)
+    stages: Vec<(String, String, String)>,
+    /// 底部一句话
+    status: String,
+    /// 面板地址（成功后填）
+    url: String,
+    /// 失败了吗（决定边框颜色）
+    failed: bool,
+    /// 自动开服只试一次，免得连不上面板时反复重启流程
+    tried: bool,
+}
+
+/// 和 `mcauto/launcher.py::STAGES` 一一对应，顺序也一样。
+const LAUNCH_STAGES: [(&str, &str); 8] = [
+    ("preflight", "检查离线包"),
+    ("python", "准备 Python"),
+    ("deps", "安装面板依赖"),
+    ("core", "安装 mcauto"),
+    ("java", "准备 Java"),
+    ("panel", "启动面板"),
+    ("open", "打开面板"),
+    ("trim", "释放内存"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
@@ -133,6 +169,10 @@ struct State {
     /// 页签轮询线程看这个：(页签下标, 实例下标)。换页签/换实例都会写一次，
     /// 后台看到变化就立刻重拉，而不是干等下一个 1.5 秒。
     focus: Arc<Mutex<(usize, usize)>>,
+    /// 鼠标正悬停在刻度栏第几项（液体金属的放大/提亮都看它）
+    hover_rail: Option<usize>,
+    /// 覆盖层里选的是"在线"还是"离线"
+    launch_online: bool,
     selected: usize,
     tab: usize,
     seen_stamp: u64,
@@ -966,6 +1006,7 @@ impl State {
     fn snapshot(&self) -> Shared {
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         Shared {
+            launch: Launch::default(),
             servers: guard.servers.clone(),
             logs: guard.logs.clone(),
             system: guard.system.clone(),
@@ -1242,14 +1283,14 @@ fn chip(label: &'static str, primary: bool, t: &tok::Theme, accent: Color) -> El
         .radius(10.0)
         .continuous_corners()
         .center()
-        // 苹果那种按键不是纯色块：上面亮、下面暗，一层极淡的"糖衣"高光。
-        // 用竖向渐变做这个，比加内阴影便宜，而且在暗色底上很自然。
+        // 按键做成一小片液体金属：窄带交替反光 + 亮边，看起来有厚度又不抢戏
         .linear_gradient(
-            1.5708,
-            [
-                (0.0, Color::WHITE.alpha(if primary { 0.20 } else { 0.10 })),
-                (1.0, Color::WHITE.alpha(if primary { 0.10 } else { 0.04 })),
-            ],
+            1.45,
+            if primary {
+                metal_stops(Metal::Chrome, 0.42)
+            } else {
+                metal_stops(Metal::Gunmetal, 0.24)
+            },
         )
         .border(
             1.0,
@@ -1823,10 +1864,174 @@ fn statusbar(server: Option<&Server>, snap: &Shared, t: &tok::Theme) -> El {
 
 /// 右侧刻度栏。每一行左边一根"刻度"：选中是强调色、未选中是很淡的白线，
 /// 选中的行后面再加一层 6% 的白——这就是那种"仪表盘刻度"的感觉，不靠图标。
+
+/// 液体金属的四种合金：铬 / 金 / 玫瑰金 / 炮铜。
+/// 每套都是"亮—暗—亮"交替的窄色带，靠这个交错模拟金属反光面，
+/// 而不是靠一张贴图（这个 exe 不带任何图片资源）。
+#[derive(Clone, Copy)]
+enum Metal {
+    Chrome,
+    Gold,
+    Rose,
+    Gunmetal,
+}
+
+fn metal_stops(kind: Metal, k: f32) -> Vec<(f32, Color)> {
+    // (位置, r, g, b)
+    let rows: [(f32, f32, f32, f32); 8] = match kind {
+        Metal::Chrome => [
+            (0.00, 1.00, 1.00, 1.00),
+            (0.14, 0.55, 0.58, 0.64),
+            (0.30, 0.95, 0.97, 1.00),
+            (0.46, 0.38, 0.41, 0.48),
+            (0.62, 0.88, 0.91, 0.96),
+            (0.78, 0.28, 0.31, 0.36),
+            (0.92, 0.78, 0.82, 0.88),
+            (1.00, 0.52, 0.55, 0.61),
+        ],
+        Metal::Gold => [
+            (0.00, 1.00, 0.90, 0.55),
+            (0.14, 0.62, 0.47, 0.16),
+            (0.30, 0.99, 0.94, 0.70),
+            (0.46, 0.45, 0.33, 0.10),
+            (0.62, 0.96, 0.86, 0.52),
+            (0.78, 0.40, 0.29, 0.08),
+            (0.92, 1.00, 0.95, 0.78),
+            (1.00, 0.58, 0.44, 0.15),
+        ],
+        Metal::Rose => [
+            (0.00, 1.00, 0.84, 0.78),
+            (0.14, 0.66, 0.46, 0.42),
+            (0.30, 1.00, 0.90, 0.85),
+            (0.46, 0.48, 0.32, 0.29),
+            (0.62, 0.98, 0.80, 0.74),
+            (0.78, 0.44, 0.29, 0.26),
+            (0.92, 1.00, 0.92, 0.88),
+            (1.00, 0.60, 0.42, 0.38),
+        ],
+        Metal::Gunmetal => [
+            (0.00, 0.72, 0.77, 0.86),
+            (0.14, 0.24, 0.27, 0.33),
+            (0.30, 0.78, 0.83, 0.92),
+            (0.46, 0.18, 0.20, 0.25),
+            (0.62, 0.66, 0.71, 0.80),
+            (0.78, 0.15, 0.17, 0.21),
+            (0.92, 0.70, 0.75, 0.84),
+            (1.00, 0.26, 0.29, 0.35),
+        ],
+    };
+    rows.iter()
+        .map(|(at, r, g, b)| (*at, c((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, k)))
+        .collect()
+}
+
+/// 刻度栏的图标：全部用基本图形拼（不带图标字体，省一个依赖）。
+/// `k` 是悬停放大倍数，图标自身跟着放大，不是整块缩放。
+fn rail_icon(index: usize, ink: Color, hot: Option<Color>, k: f32) -> El {
+    let base = 16.0 * k;
+    let u = base / 16.0;
+    let hl = hot.unwrap_or(ink);
+    let mut b = el().size(base, base);
+    match index {
+        0 => {
+            // 控制台：三行日志
+            for i in 0..3u8 {
+                let w = if i == 2 { 6.0 } else { 10.0 } * u;
+                b = b.child(
+                    el().absolute(3.0 * u, (3.5 + i as f32 * 4.0) * u).size(w, 1.6 * u)
+                        .radius(0.8 * u).fill(ink),
+                );
+            }
+        }
+        1 => {
+            // 整合包：方框 + 中心点
+            b = b
+                .child(el().absolute(2.0 * u, 2.0 * u).size(12.0 * u, 12.0 * u)
+                    .radius(3.2 * u).border(1.4 * u, ink))
+                .child(el().absolute(6.6 * u, 6.6 * u).size(2.8 * u, 2.8 * u)
+                    .radius(1.2 * u).fill(hl));
+        }
+        2 => {
+            // 玩家：头 + 肩
+            b = b
+                .child(el().absolute(5.6 * u, 2.4 * u).size(4.8 * u, 4.8 * u)
+                    .radius(2.4 * u).fill(ink))
+                .child(el().absolute(2.8 * u, 9.2 * u).size(10.4 * u, 4.4 * u)
+                    .radius(2.2 * u).fill(ink));
+        }
+        3 => {
+            // 插件：2×2 方块
+            for (dx, dy) in [(2.4f32, 2.4f32), (8.6, 2.4), (2.4, 8.6), (8.6, 8.6)] {
+                b = b.child(el().absolute(dx * u, dy * u).size(5.0 * u, 5.0 * u)
+                    .radius(1.6 * u).fill(ink));
+            }
+        }
+        4 => {
+            // 工具：横竖交叉（扳手/改锥的抽象）
+            b = b
+                .child(el().absolute(2.6 * u, 7.0 * u).size(10.8 * u, 2.2 * u)
+                    .radius(1.1 * u).fill(ink))
+                .child(el().absolute(6.9 * u, 2.6 * u).size(2.2 * u, 10.8 * u)
+                    .radius(1.1 * u).fill(hl));
+        }
+        5 => {
+            // 托管：靶心
+            b = b
+                .child(el().absolute(2.4 * u, 2.4 * u).size(11.2 * u, 11.2 * u)
+                    .radius(5.6 * u).border(1.4 * u, ink))
+                .child(el().absolute(6.4 * u, 6.4 * u).size(3.2 * u, 3.2 * u)
+                    .radius(1.6 * u).fill(hl));
+        }
+        6 => {
+            // 设置：两条滑杆 + 两个旋钮
+            b = b
+                .child(el().absolute(2.6 * u, 5.0 * u).size(10.8 * u, 1.6 * u)
+                    .radius(0.8 * u).fill(ink))
+                .child(el().absolute(4.4 * u, 3.6 * u).size(3.2 * u, 3.2 * u)
+                    .radius(1.6 * u).fill(hl))
+                .child(el().absolute(2.6 * u, 9.6 * u).size(10.8 * u, 1.6 * u)
+                    .radius(0.8 * u).fill(ink))
+                .child(el().absolute(8.6 * u, 8.2 * u).size(3.2 * u, 3.2 * u)
+                    .radius(1.6 * u).fill(hl));
+        }
+        7 => {
+            // 发现：放大镜（环 + 柄）
+            b = b
+                .child(el().absolute(2.2 * u, 2.2 * u).size(9.6 * u, 9.6 * u)
+                    .radius(4.8 * u).border(1.5 * u, ink))
+                .child(el().absolute(10.4 * u, 10.4 * u).size(3.4 * u, 2.0 * u)
+                    .radius(1.0 * u).fill(hl));
+        }
+        8 => {
+            // 任务：三条勾选项
+            for i in 0..3u8 {
+                let y = (3.4 + i as f32 * 3.8) * u;
+                b = b
+                    .child(el().absolute(2.6 * u, y).size(2.2 * u, 2.2 * u)
+                        .radius(0.7 * u).fill(if i == 0 { hl } else { ink }))
+                    .child(el().absolute(6.4 * u, y + 0.3 * u).size(7.0 * u, 1.6 * u)
+                        .radius(0.8 * u).fill(ink));
+            }
+        }
+        _ => {
+            // 信息：i
+            b = b
+                .child(el().absolute(6.9 * u, 2.6 * u).size(2.2 * u, 2.2 * u)
+                    .radius(1.1 * u).fill(hl))
+                .child(el().absolute(6.9 * u, 6.4 * u).size(2.2 * u, 7.0 * u)
+                    .radius(1.1 * u).fill(ink));
+        }
+    }
+    b
+}
+
 fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
     let mut items = col().w_full().gap(2.0);
     for (index, (_, label)) in TABS.iter().enumerate() {
         let on = index == s.tab;
+        let hot = s.hover_rail == Some(index);
+        let k = if hot { 1.34 } else { 1.0 };
+        let ink = if on || hot { pal.accent } else { t.text_secondary.alpha(0.78) };
         items = items.child(
             row()
                 .key(format!("rail-{index}"))
@@ -1834,25 +2039,57 @@ fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
                 .label(*label)
                 .focusable(true)
                 .w_full()
-                .h(32.0)
-                .padding(6.0)
-                .gap(8.0)
+                .h(34.0)
+                .padding(7.0)
+                .gap(9.0)
                 .center_y()
-                .radius(8.0)
+                .radius(11.0)
                 .continuous_corners()
-                .fill(if on { Color::WHITE.alpha(0.07) } else { Color::TRANSPARENT })
-                .child(
-                    el()
-                        .size(2.0, if on { 15.0 } else { 9.0 })
-                        .radius(1.0)
-                        .fill(if on { pal.accent } else { Color::WHITE.alpha(0.16) }),
+                // 选中项是"炮铜"合金的窄带反光，悬停是极淡的铬带
+                .linear_gradient(
+                    1.35,
+                    if on {
+                        metal_stops(Metal::Gunmetal, 0.34)
+                    } else if hot {
+                        metal_stops(Metal::Chrome, 0.12)
+                    } else {
+                        metal_stops(Metal::Chrome, 0.0)
+                    },
                 )
+                .border(
+                    1.0,
+                    if on {
+                        pal.accent.alpha(0.38)
+                    } else if hot {
+                        Color::WHITE.alpha(0.16)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .shadow(if on { 0.0 } else { 0.0 }, if on { 8.0 } else { 0.0 }, Color::BLACK.alpha(0.35))
+                .child(rail_icon(index, ink, Some(pal.accent), k))
                 .child(
                     text(*label)
-                        .font(TextStyle::new(11.5, if on { 600.0 } else { 450.0 }))
-                        .color(if on { pal.accent } else { t.text_secondary.alpha(0.85) })
+                        .font(TextStyle::new(
+                            11.5 * if hot { 1.05 } else { 1.0 },
+                            if on { 620.0 } else if hot { 560.0 } else { 450.0 },
+                        ))
+                        .color(if on {
+                            pal.accent
+                        } else if hot {
+                            t.text
+                        } else {
+                            t.text_secondary.alpha(0.86)
+                        })
                         .truncate(),
                 )
+                .on_hover_change(move |st: &mut State, over, _tx| {
+                    if over {
+                        st.hover_rail = Some(index);
+                    } else if st.hover_rail == Some(index) {
+                        st.hover_rail = None;
+                    }
+                })
                 .on_press(move |st: &mut State| st.tab = index),
         );
     }
@@ -1863,8 +2100,8 @@ fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
         .h_full()
         .padding(tok::space::S3)
         .gap(tok::space::S3)
-        .fill(Color::WHITE.alpha(0.025))
-        .backdrop_blur(10.0)
+        .fill(Color::WHITE.alpha(0.022))
+        .backdrop_blur(12.0)
         .child(items)
         .child(spacer())
         .child(el().h(1.0).w_full().fill(Color::WHITE.alpha(0.07)))
@@ -1873,16 +2110,250 @@ fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
                 .font(TextStyle::new(10.0, 500.0))
                 .color(t.text_secondary.alpha(0.5)),
         )
+        // 底部那条"液体金属"：炮铜 + 铬的窄带
         .child(
             el()
                 .w_full()
                 .h(3.0)
-                .radius(2.0)
-                .linear_gradient(1.5708, metal_h(pal)),
+                .radius(1.5)
+                .linear_gradient(1.5708, metal_stops(Metal::Chrome, 0.9)),
         )
 }
 
-fn view(s: &State, _: &mut Cx<State>) -> El {
+/// 入口视图：平时是主界面；开服覆盖层要显示时，压在它上面。
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let base = main_view(s, cx);
+    let snap = s.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !snap.launch.open {
+        return base;
+    }
+    let t = tok::theme(true);
+    let pal = pal();
+    el()
+        .w_full()
+        .h_full()
+        .child(base)
+        .child(launch_overlay(s, &snap, &t, &pal))
+}
+
+/// 一键开服的覆盖层：半透明磨砂遮罩 + 一张液体金属卡片。
+fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
+    let l = &snap.launch;
+    let accent = pal.accent;
+
+    let stage_icon = |state: &str| -> (&'static str, Color) {
+        match state {
+            "ok" => ("\u{2713}", c(0x34, 0xd3, 0x99, 1.0)),
+            "skip" => ("\u{2013}", t.text_secondary.alpha(0.5)),
+            "busy" | "running" => ("\u{25c6}", accent),
+            "fail" | "error" => ("\u{2715}", c(0xf8, 0x71, 0x71, 1.0)),
+            _ => ("\u{00b7}", t.text_secondary.alpha(0.35)),
+        }
+    };
+
+    let mut rows = col().w_full().gap(1.0);
+    for (id, label) in LAUNCH_STAGES {
+        let (state, detail) = l
+            .stages
+            .iter()
+            .find(|(sid, _, _)| sid == id)
+            .map(|(_, st, d)| (st.clone(), d.clone()))
+            .unwrap_or(("waiting".to_string(), String::new()));
+        let (glyph, colour) = stage_icon(&state);
+        rows = rows.child(
+            row()
+                .key(format!("ln-{id}"))
+                .w_full()
+                .h(30.0)
+                .gap(10.0)
+                .center_y()
+                .child(text(glyph).font(TextStyle::new(12.5, 700.0)).color(colour).w(14.0))
+                .child(text(label).font(TextStyle::new(13.0, 520.0)).color(t.text.alpha(0.92)).w(112.0))
+                .child(
+                    text(detail)
+                        .font(TextStyle::new(12.0, 450.0))
+                        .color(if state == "fail" || state == "error" {
+                            c(0xf8, 0x71, 0x71, 1.0)
+                        } else {
+                            t.text_secondary.alpha(0.8)
+                        })
+                        .truncate(),
+                ),
+        );
+    }
+
+    let done = l.stages.iter().filter(|(_, st, _)| st == "ok").count();
+    let frac = done as f32 / LAUNCH_STAGES.len() as f32;
+
+    // 两个来源按钮：选中态是"炮铜"液体金属，未选中是极淡的铬带
+    let mut modes = row().gap(10.0);
+    for (online, name, sub) in [
+        (false, "离线", "只用包里的东西 · 不联网"),
+        (true, "在线", "走 CERNET / 清华镜像拿最新"),
+    ] {
+        let on = s.launch_online == online;
+        let mode_key: &'static str = if online { "online" } else { "offline" };
+        modes = modes.child(
+            col()
+                .key(format!("ln-mode-{mode_key}"))
+                .role("button")
+                .label(name)
+                .focusable(true)
+                .w(232.0)
+                .padding(12.0)
+                .gap(3.0)
+                .radius(14.0)
+                .continuous_corners()
+                .linear_gradient(
+                    1.4,
+                    if on {
+                        metal_stops(Metal::Gunmetal, 0.36)
+                    } else {
+                        metal_stops(Metal::Chrome, 0.08)
+                    },
+                )
+                .border(1.0, if on { accent.alpha(0.5) } else { Color::WHITE.alpha(0.09) })
+                .child(
+                    text(name)
+                        .font(TextStyle::new(14.0, 620.0))
+                        .color(if on { accent } else { t.text.alpha(0.9) }),
+                )
+                .child(
+                    text(sub)
+                        .font(TextStyle::new(11.5, 450.0))
+                        .color(t.text_secondary.alpha(0.75)),
+                )
+                .on_press(move |s: &mut State| {
+                    s.launch_online = online;
+                    if !s.shared.lock().unwrap_or_else(|e| e.into_inner()).launch.busy {
+                        let mut g = s.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        g.launch.requested = Some(mode_key.to_string());
+                        g.launch.open = true;
+                        g.launch.failed = false;
+                        g.launch.status = "开始…".into();
+                        g.stamp += 1;
+                    }
+                }),
+        );
+    }
+
+    let card = col()
+        .key("launch-card")
+        .w(620.0)
+        .padding(26.0)
+        .gap(14.0)
+        .radius(22.0)
+        .continuous_corners()
+        .linear_gradient(1.5, metal_stops(Metal::Chrome, 0.10))
+        .border(1.0, if l.failed { c(0xf8, 0x71, 0x71, 0.55) } else { Color::WHITE.alpha(0.14) })
+        .shadow(0.0, 40.0, Color::BLACK.alpha(0.55))
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(text("一键开服").font(TextStyle::new(19.0, 700.0)).color(t.text))
+                .child(
+                    text(format!("v{VERSION}"))
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(t.text_secondary.alpha(0.6)),
+                )
+                .child(spacer())
+                .child(
+                    text(if l.busy { "进行中" } else if l.failed { "失败" } else { "就绪" })
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(if l.busy {
+                            accent
+                        } else if l.failed {
+                            c(0xf8, 0x71, 0x71, 1.0)
+                        } else {
+                            c(0x34, 0xd3, 0x99, 1.0)
+                        }),
+                ),
+        )
+        .child(
+            text("双击一个 exe 就够了：检查离线包 → 准备 Python → 装依赖 → 装 mcauto → 备 Java → 起面板 → 开面板 → 释放内存")
+                .font(TextStyle::new(12.0, 450.0))
+                .color(t.text_secondary.alpha(0.8))
+                .truncate(),
+        )
+        .child(modes)
+        .child(rows)
+        .child(
+            el()
+                .w_full()
+                .h(4.0)
+                .radius(2.0)
+                .linear_gradient(1.5708, metal_stops(Metal::Chrome, 0.85))
+                .w_frac(frac.max(0.02)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(if l.status.is_empty() {
+                        "选一种来源，然后它会自己开始".to_string()
+                    } else {
+                        l.status.clone()
+                    })
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(if l.failed {
+                        c(0xf8, 0x71, 0x71, 1.0)
+                    } else {
+                        t.text_secondary.alpha(0.85)
+                    })
+                    .truncate(),
+                )
+                .child(spacer())
+                .child(
+                    text(if l.url.is_empty() { String::new() } else { l.url.clone() })
+                        .font(TextStyle::new(11.5, 500.0).mono())
+                        .color(accent.alpha(0.9)),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(spacer())
+                .child(
+                    chip("重新开一次", true, t, accent).on_press(|s: &mut State| {
+                        let mode = if s.launch_online { "online" } else { "offline" };
+                        let mut g = s.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if !g.launch.busy {
+                            g.launch.requested = Some(mode.to_string());
+                            g.launch.failed = false;
+                            g.launch.status = "开始…".into();
+                            g.launch.open = true;
+                            g.stamp += 1;
+                        }
+                    }),
+                )
+                .child(
+                    chip("先不管", false, t, accent).on_press(|s: &mut State| {
+                        let mut g = s.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        g.launch.open = false;
+                        g.stamp += 1;
+                    }),
+                ),
+        );
+
+    // 必须 absolute：根节点是纵向排列，不定位的话覆盖层会被挤到窗口下面去
+    el()
+        .key("launch-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.62))
+        .backdrop_blur(16.0)
+        .child(card)
+}
+
+fn main_view(s: &State, _: &mut Cx<State>) -> El {
     let snap = s.snapshot();
     let t = tok::theme(true);
     let pal = pal();
@@ -1960,6 +2431,174 @@ impl State {
 }
 
 // ---------------------------------------------------------------- 入口
+
+/// 找到包里的 Python：优先 vendor 自带的，其次 PATH 上的。
+fn launch_python() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("MCAUTO_LAUNCH_PY") {
+        return std::path::PathBuf::from(p);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let bundled = dir.join("vendor").join("py").join("python.exe");
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
+    std::path::PathBuf::from("python")
+}
+
+/// 真正跑一次开服流程。阻塞，所以只在后台线程里调。
+fn run_launch(shared: Arc<Mutex<Shared>>, waker: Waker, mode: String) {
+    use std::process::{Command, Stdio};
+
+    let set = |stage: &str, state: &str, detail: &str| {
+        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = g.launch.stages.iter_mut().find(|(id, _, _)| id == stage) {
+            slot.1 = state.to_string();
+            slot.2 = detail.to_string();
+        } else {
+            g.launch.stages.push((stage.to_string(), state.to_string(), detail.to_string()));
+        }
+        g.launch.status = format!("{detail}");
+        g.stamp += 1;
+        waker();
+    };
+
+    {
+        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.launch.stages.clear();
+        g.launch.busy = true;
+        g.launch.failed = false;
+        g.launch.open = true;
+        g.launch.url.clear();
+        for (id, _) in LAUNCH_STAGES {
+            g.launch.stages.push((id.to_string(), "waiting".to_string(), String::new()));
+        }
+        g.launch.status = if mode == "online" { "在线：走镜像拿最新版…".into() } else { "离线：只用包里的东西…".into() };
+        g.stamp += 1;
+    }
+    waker();
+
+    let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()));
+    let py = launch_python();
+    // 包里的 CPython 是 embeddable 版，带 python312._pth（等于 -I 隔离模式）：
+    // PYTHONPATH 会被忽略、cwd 也不在 sys.path 里，所以不能直接 -m，
+    // 必须自己把包目录塞进 sys.path 再 runpy 跑起来。
+    const BOOTSTRAP: &str =
+        "import sys; sys.path.insert(0, sys.argv.pop(1)); import runpy; runpy.run_module('mcauto.launcher', run_name='__main__')";
+    let mut cmd = Command::new(&py);
+    cmd.arg("-u").arg("-c").arg(BOOTSTRAP);
+    if let Some(dir) = &dir {
+        cmd.arg(dir.to_string_lossy().to_string());
+    } else {
+        cmd.arg(".");
+    }
+    cmd.args(["--mode", &mode, "--port", "8413", "--format", "tsv", "--no-browser"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = &dir {
+        cmd.current_dir(dir);
+        let tmp = dir.join(".mc-tmp");
+        let _ = std::fs::create_dir_all(&tmp);
+        cmd.env("MCAUTO_VENDOR", dir.join("vendor"));
+        cmd.env("TMP", &tmp).env("TEMP", &tmp).env("TMPDIR", &tmp);
+    }
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            set("preflight", "fail", &format!("拉不起 Python（{e}）：这台机器上还没装，或者 vendor\\py 不在"));
+            let mut g = shared.lock().unwrap_or_else(|e2| e2.into_inner());
+            g.launch.busy = false;
+            g.launch.failed = true;
+            g.stamp += 1;
+            waker();
+            return;
+        }
+    };
+
+    if let Some(out) = child.stdout.take() {
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(out);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let raw = line.trim_end();
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let mut parts = raw.split('\t');
+                    let id = parts.next().unwrap_or("").to_string();
+                    let state = parts.next().unwrap_or("").to_string();
+                    let detail = parts.collect::<Vec<_>>().join(" ");
+                    if detail.starts_with("http://") {
+                        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        g.launch.url = detail.clone();
+                        g.stamp += 1;
+                        waker();
+                    }
+                    set(&id, &state, &detail);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let code = child.wait().map(|s| s.success()).unwrap_or(false);
+    {
+        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.launch.busy = false;
+        g.launch.failed = !code;
+        // 跑成功了就把覆盖层收起来，直接看控制台
+        if code {
+            g.launch.open = false;
+            g.launch.status = if g.launch.url.is_empty() {
+                "面板就绪".into()
+            } else {
+                format!("面板就绪 {}", g.launch.url.clone())
+            };
+        } else {
+            g.launch.open = true;
+            if g.launch.status.is_empty() {
+                g.launch.status = "开服失败，看下面哪一步红了".into();
+            }
+        }
+        g.stamp += 1;
+    }
+    waker();
+}
+
+/// 盯着 `launch.requested` 的小线程：按钮只写一个字符串，真正的活在它这儿干。
+fn spawn_launch_watch(shared: Arc<Mutex<Shared>>, waker: Waker) {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(250));
+        let want = {
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if g.launch.busy {
+                None
+            } else if let Some(mode) = g.launch.requested.take() {
+                Some(mode)
+            } else if !g.launch.tried && g.error.is_some() {
+                // 面板连不上 = 第一次跑：自己把开服流程拉起来（这就是"合成一个 exe"的意义）
+                g.launch.tried = true;
+                g.launch.open = true;
+                g.launch.status = "面板没起来，先跑一次开服流程…".into();
+                g.stamp += 1;
+                Some(std::env::var("MCAUTO_CLIENT_MODE").unwrap_or_else(|_| "offline".into()))
+            } else {
+                None
+            }
+        };
+        if let Some(mode) = want {
+            run_launch(Arc::clone(&shared), waker.clone(), mode);
+        }
+    });
+}
 
 fn static_mode() -> bool {
     std::env::args().any(|a| {
@@ -2069,6 +2708,8 @@ fn main() {
                 return;
             }
             spawn_pollers(Arc::clone(&s.shared), waker.clone(), Arc::clone(&s.cursor));
+            // 合并版的另一半：把开服流程也挂在这个进程里
+            spawn_launch_watch(Arc::clone(&s.shared), waker.clone());
             spawn_page_poller(Arc::clone(&s.shared), waker, Arc::clone(&s.focus));
         }),
         scenes: &[
@@ -2107,6 +2748,30 @@ fn main() {
                 guard.system = demo_system();
                 guard.stamp += 1;
             }),
+            ("launch", |s| {
+                {
+                    let mut g = s.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    g.servers = demo_servers();
+                    g.logs = demo_logs();
+                    g.system = demo_system();
+                    g.stamp += 1;
+                }
+                let mut g = s.shared.lock().unwrap_or_else(|e| e.into_inner());
+                g.launch.open = true;
+                g.launch.busy = true;
+                g.launch.stages = vec![
+                    ("preflight".into(), "ok".into(), "vendor · jar 3 · 轮子 28 · JDK 1".into()),
+                    ("python".into(), "ok".into(), "3.12.10（包内自带）python.exe".into()),
+                    ("deps".into(), "ok".into(), "用包里的轮子装好了，全程没联网".into()),
+                    ("core".into(), "skip".into(), "已经是 1.17.0，跳过".into()),
+                    ("java".into(), "busy".into(), "找 Java 21…".into()),
+                    ("panel".into(), "waiting".into(), "".into()),
+                    ("open".into(), "waiting".into(), "".into()),
+                    ("trim".into(), "waiting".into(), "".into()),
+                ];
+                g.launch.status = "正在开服…".into();
+                g.stamp += 1;
+            }),
             ("offline", |s| {
                 let mut guard = s.shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.error = Some("连不上面板：请先跑一次 Setup-Offline.cmd".into());
@@ -2123,6 +2788,10 @@ fn main() {
             cursor: Arc::clone(&cursor_for_state),
             focus: Arc::clone(&focus_for_state),
             selected: 0,
+            hover_rail: None,
+            launch_online: std::env::var("MCAUTO_CLIENT_MODE")
+                .map(|v| v == "online")
+                .unwrap_or(false),
             // 出图/自测时可以用 MCAUTO_CLIENT_TAB=1..9 直接落到某个页签
             tab: std::env::var("MCAUTO_CLIENT_TAB")
                 .ok()
