@@ -112,62 +112,20 @@ Java、建目录、按硬件调参、装计划任务）。
 
 ## 一键开服：双击一个 exe 就开起来
 
-不想碰命令行的人用这个。离线包里带了启动器：
-
-| 平台 | 入口 | 形态 |
-|---|---|---|
-| Windows | `mcauto.exe` | 深色图形窗口，和面板同一套配色 |
-| Linux / VPS | `sh mcauto-launch.sh` | 终端界面（服务器没桌面） |
-
-![一键开服启动器](docs/images/launcher.png)
-
-**Windows 三步**：
+从 1.17 开始，包里**只有一个入口**：`mcauto.exe`。它是面板客户端的原生窗口，面板还没起来时会先自己
+跑一遍开服流程（八阶段回执 + 覆盖层进度），起来了再把数据灌进侧栏和控制台。
 
 ```
 解压 mcauto-offline-<版本>-windows-x64.zip
-双击 Setup-Offline.cmd     # 装依赖，全程离线
-双击 mcauto.exe            # 选来源 → 看阶段 → 面板自己打开
+  └─ Setup-Offline.cmd   第一次跑：把包里的依赖装进包里的 Python（全程不联网）
+  └─ mcauto.exe          之后每次：双击它
+  └─ launcher.exe        退路：只有开服窗口，看不到面板（客户端起不来时用）
 ```
 
-**Linux 两步**：
+Linux 没有桌面，入口是终端：`sh install-offline.sh` → `sh mcauto-launch.sh`。
 
-```
-tar xf mcauto-offline-<版本>-linux-x64.tar.gz && cd mcauto-offline-*
-sh install-offline.sh && sh mcauto-launch.sh
-```
-
-窗口里有两张卡片，点一张就开始：
-
-- **离线（用包里的东西）**：完全不联网。JDK、服务端 jar、Python 轮子、Python 解释器都在
-  `vendor/` 里，装的就是包里的版本。
-- **在线（走镜像下最新）**：第一次要联网，JDK 走清华/南大/华为镜像，jar 走官方，
-  轮子走 CERNET 镜像；镜像全不通才回落到官方源。
-
-跑起来以后是八行阶段，每行右边写具体回执，不是转圈：
-
-```
-✓ 检查离线包    vendor · jar 3 · 轮子 28 · JDK 1
-✓ 准备 Python   3.12.10（包内自带）python.exe
-✓ 安装面板依赖  用包里的轮子装好了，全程没联网
-· 安装 mcauto   已经是 1.12.0，跳过
-✓ 准备 Java     Java 21 · jdk-21.0.13.1+2
-✓ 启动面板      http://127.0.0.1:8413/ 已就绪
-✓ 打开面板      浏览器已打开
-✓ 释放内存      启动器本身只占 N MB，工作集已还给系统
-```
-
-失败时那一行写清楚原因（比如「没找到 python3」「端口被占用」「Java 21 装不上」），
-并把退出码翻成人话，不会只闪一下就没了。
-
-想交给脚本跑（无人值守 / CI）用环境变量：
-
-| 变量 | 作用 |
-|---|---|
-| `MCAUTO_LAUNCH_MODE=offline\|online` | 跳过选卡片，直接开跑 |
-| `MCAUTO_LAUNCH_PORT=8413` | 面板端口 |
-| `MCAUTO_LAUNCH_NOBROWSER=1` | 不自动开浏览器 |
-| `MCAUTO_LAUNCH_EXIT_AFTER=1` | 跑完自动关窗（失败等 2.5 秒，成功 1.2 秒） |
-| `MCAUTO_LAUNCH_PY=<路径>` | 指定解释器（默认用包里的） |
+环境变量（无人值守/自测用）：`MCAUTO_CLIENT_MODE=offline|online` 决定自动用哪种来源，
+`MCAUTO_CLIENT_TAB=1..9` 直接落到某一页，`MCAUTO_CLIENT_PALETTE=镜面|极光|樱雾|森野|琥珀|石墨` 换配色。
 
 ## 起不来的时候，它会告诉你怎么回事
 
