@@ -28,11 +28,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from . import config
-from . import crash, geekbench as gb_mod, host as host_mod, modrinth, rcon, tunnel
+from . import crash, geekbench as gb_mod, host as host_mod, memory as memory_mod, modrinth, rcon, tunnel
 from . import uninstall as uninstall_mod
 from . import update as update_mod
 from .config import Settings, docs_mode, load_settings, save_settings
@@ -384,6 +384,7 @@ def create_app(
     settings: Settings | None = None, supervisor: "Supervisor | None" = None
 ) -> FastAPI:
     settings = settings or load_settings()
+    _start_update_probe(settings)
     token = os.environ.get("MCAUTO_TOKEN", "").strip()
     tasks = Tasks()
     pool = RconPool()
@@ -533,7 +534,7 @@ def create_app(
         # ---- 数据目录 / 气球（客户端用，网页版不铺 UI） ----
     @app.get("/api/datadir")
     def api_datadir() -> dict[str, Any]:
-        s = settings()
+        s = settings
         return {"data_dir": str(s.data_dir), "pointer": str(config.pointer_path()),
                 "servers": str(s.servers_dir), "exists": s.data_dir.is_dir()}
 
@@ -552,19 +553,32 @@ def create_app(
 
     @app.get("/api/memory/balloon")
     def api_balloon() -> dict[str, Any]:
-        s = settings()
+        s = settings
         return memory_mod.balloon_plan(s)
 
 
     @app.post("/api/memory/balloon")
     def api_balloon_apply() -> dict[str, Any]:
-        return memory_mod.apply_balloon(settings())
+        return memory_mod.apply_balloon(settings)
 
 
     @app.get("/api/update")
     def api_update() -> dict[str, Any]:
         """看一眼有没有新版本。带 6 小时缓存，不会每次都打 GitHub。"""
-        return update_mod.check(settings)
+        info = update_mod.check(settings)
+        info["auto_update"] = update_mod.auto_update_mode(settings)
+        return info
+
+    @app.post("/api/update/policy")
+    def api_update_policy(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        """改自动更新策略：off 不查 / notify 只提示 / download 自动下载到 .mcauto-update。"""
+        body = body or {}
+        mode = str(body.get("mode") or "").strip().lower()
+        if mode not in ("off", "notify", "download"):
+            raise HTTPException(status_code=400, detail="只能是 off / notify / download")
+        settings.auto_update = mode
+        saved = config.save_settings(settings)
+        return {"ok": True, "auto_update": mode, "saved": str(saved)}
 
     @app.post("/api/update/check")
     def api_update_check(force: bool = True) -> dict[str, Any]:
@@ -1884,6 +1898,33 @@ def create_app(
 
 
 # ---------------------------------------------------------------- 启动
+
+
+def _update_probe(settings: Any) -> None:
+    """启动后在后台问一次"有没有新版本"。
+
+    为什么不在请求里做：面板第一次打开就要出图，不能为了查版本卡住首屏。
+    策略来自 `settings.auto_update`：
+      off      完全不查
+      notify   只查（默认）——面板/客户端自己提示
+      download 查到就顺手下到 .mcauto-update（仍然要用户自己双击 apply-update 才换包）
+    """
+    try:
+        mode = update_mod.auto_update_mode(settings)
+        if mode == "off":
+            return
+        info = update_mod.check(settings)
+        if mode == "download" and info.get("newer") and info.get("asset"):
+            pack_root = update_mod.pack_root_from_vendor()
+            update_mod.apply(info, pack_root)
+    except Exception:  # noqa: BLE001 - 后台探测永远不许影响主流程
+        return
+
+
+def _start_update_probe(settings: Any) -> None:
+    import threading as _threading
+
+    _threading.Thread(target=_update_probe, args=(settings,), name="mcauto-update-probe", daemon=True).start()
 
 
 def serve(
