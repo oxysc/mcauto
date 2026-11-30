@@ -31,6 +31,7 @@ from typing import Any, Callable
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
+from . import config
 from . import crash, geekbench as gb_mod, host as host_mod, modrinth, rcon, tunnel
 from . import uninstall as uninstall_mod
 from . import update as update_mod
@@ -528,6 +529,37 @@ def create_app(
         inst = _instance_or_404(settings, name)
         text = inst.tail(tail)
         return {"items": crash.audit("\n".join(text)), "lines": len(text)}
+
+        # ---- 数据目录 / 气球（客户端用，网页版不铺 UI） ----
+    @app.get("/api/datadir")
+    def api_datadir() -> dict[str, Any]:
+        s = settings()
+        return {"data_dir": str(s.data_dir), "pointer": str(config.pointer_path()),
+                "servers": str(s.servers_dir), "exists": s.data_dir.is_dir()}
+
+
+    @app.post("/api/datadir")
+    def api_datadir_set(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        body = body or {}
+        hop = str(body.get("path") or "").strip()
+        if not hop:
+            raise HTTPException(status_code=400, detail="要给一个路径，例如 D:\\mcauto")
+        try:
+            return config.set_data_dir(hop, move=bool(body.get("move")))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+    @app.get("/api/memory/balloon")
+    def api_balloon() -> dict[str, Any]:
+        s = settings()
+        return memory_mod.balloon_plan(s)
+
+
+    @app.post("/api/memory/balloon")
+    def api_balloon_apply() -> dict[str, Any]:
+        return memory_mod.apply_balloon(settings())
+
 
     @app.get("/api/update")
     def api_update() -> dict[str, Any]:
