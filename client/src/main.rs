@@ -38,7 +38,7 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.19.0";
+const VERSION: &str = "1.20.0";
 
 const SIDEBAR_W: f32 = 236.0;
 const RAIL_W: f32 = 134.0;
@@ -1001,7 +1001,28 @@ fn page_settings(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&S
             let brief: String = notes.lines().filter(|l| !l.trim().is_empty()).take(4).collect::<Vec<_>>().join("  ");
             upd.push(note(t, &brief.chars().take(220).collect::<String>()));
         }
-        upd.push(note(t, "更新要看命令行：mcauto upgrade（默认只提示不自动换包）"));
+        let mut buttons = row().w_full().gap(8.0);
+        buttons = buttons.child(
+            chip("检查更新", false, t, accent)
+                .key("upd-check")
+                .on_press(|s: &mut State| {
+                    s.queue_cmd("/api/update/check", "{}", "检查更新");
+                }),
+        );
+        if newer {
+            buttons = buttons.child(
+                chip("下载并准备安装", true, t, accent)
+                    .key("upd-apply")
+                    .on_press(|s: &mut State| {
+                        s.queue_cmd("/api/update/apply", "{}", "下载新版本");
+                    }),
+            );
+        }
+        upd.push(buttons);
+        upd.push(note(
+            t,
+            "点「下载并准备安装」会把新版本解到 .mcauto-update，并在包目录写一个 apply-update.cmd；关掉 mcauto 后双击它完成替换（Windows 换不掉正在运行的 exe）。",
+        ));
     } else {
         upd.push(empty(t, "还没查过更新。"));
     }
@@ -3161,7 +3182,7 @@ fn main() {
                     ("preflight".into(), "ok".into(), "vendor · jar 3 · 轮子 28 · JDK 1".into()),
                     ("python".into(), "ok".into(), "3.12.10（包内自带）python.exe".into()),
                     ("deps".into(), "ok".into(), "用包里的轮子装好了，全程没联网".into()),
-                    ("core".into(), "skip".into(), "已经是 1.19.0，跳过".into()),
+                    ("core".into(), "skip".into(), "已经是 1.20.0，跳过".into()),
                     ("java".into(), "busy".into(), "找 Java 21…".into()),
                     ("panel".into(), "waiting".into(), "".into()),
                     ("open".into(), "waiting".into(), "".into()),
