@@ -130,12 +130,24 @@ def download(
     progress: bool = True,
     label: str | None = None,
 ) -> Path:
-    """下载到 dest，已存在且哈希匹配则直接跳过。返回最终路径。"""
+    """下载到 dest，已存在且哈希匹配则直接跳过。返回最终路径。
+
+    落盘前先问 ``vendor.stage()``：装了离线包（VPS 上最常这么用）时，
+    JDK/jar 这些固定文件直接从包里复制，一次网络请求都不发。
+    """
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     if dest.is_file() and _verify(dest, sha1, sha512, size):
         return dest
+
+    from . import vendor  # 循环导入：vendor 只用标准库，放函数里最安全
+
+    try:
+        if vendor.stage(url, dest, sha1=sha1, sha512=sha512, size=size):
+            return dest
+    except Exception as exc:  # noqa: BLE001 - 离线包坏了不能拖垮正常下载
+        print(f"  [warn] 用离线包失败（{exc}），改走网络", file=sys.stderr)
 
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
@@ -204,7 +216,9 @@ def get_json(
         try:
             req = _request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout, context=context()) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw = resp.read()
+            _remember_meta(url, raw)
+            return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             # 4xx 是确定性的，重试没意义
             if 400 <= exc.code < 500 and exc.code not in (408, 429):
@@ -214,7 +228,35 @@ def get_json(
             last_err = exc
         if attempt < retries:
             time.sleep(min(2**attempt, 8))
+    cached = _cached_meta(url)
+    if cached is not None:
+        return cached
     raise OSError(f"请求失败 {url}: {last_err}")
+
+
+def _remember_meta(url: str, raw: bytes) -> None:
+    """把 meta JSON 顺手存进离线包目录，下次断网/慢网能直接用。"""
+    if len(raw) > 2 * 1048576:  # 只缓存 meta 级别的小文件
+        return
+    from . import vendor
+
+    if vendor.root() is not None:
+        vendor.cache_meta(url, raw)
+
+
+def _cached_meta(url: str) -> Any | None:
+    """网络失败的兜底：离线包里有这个 URL 的副本就用它。"""
+    from . import vendor
+
+    raw = vendor.meta_bytes(url)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    print(f"  [offline] 用离线包里的缓存响应: {url}", file=sys.stderr)
+    return data
 
 
 def post_json(
