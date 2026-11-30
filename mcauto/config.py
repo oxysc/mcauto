@@ -140,6 +140,8 @@ class Settings:
     # 公网方式：auto = 按机器特征给建议，cloud = 明确是云服务器（不用穿透），
     # desktop = 明确是自己电脑（要走穿透）。检测会猜错，所以给人一个覆盖开关。
     share_mode: str = "auto"
+    # 自动更新的态度：off 不查 / notify 只提示（默认）/ download 自动下载到 .mcauto-update
+    auto_update: str = "notify"
 
     # --- 派生路径 ---
     @property
