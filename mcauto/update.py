@@ -408,6 +408,12 @@ def describe(info: dict[str, Any]) -> str:
     return f"已经是最新：{current}"
 
 
+def auto_update_mode(settings: Any) -> str:
+    """读 auto_update 策略：off / notify / download（无法识别的一律当 notify）。"""
+    mode = str(getattr(settings, "auto_update", "notify") or "notify").strip().lower()
+    return mode if mode in ("off", "notify", "download") else "notify"
+
+
 def pack_root_from_vendor() -> Path:
     """从 `vendor` 的位置反推包根。散装运行时（没有 vendor）就用当前目录。"""
     from . import vendor
