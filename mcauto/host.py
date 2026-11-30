@@ -204,7 +204,10 @@ class Supervisor:
             return
 
         # 1) 运行 -> 不运行：崩溃 还是 手动停止
-        if prev and not running:
+        #    「快速崩溃」（进程比一次巡检还短命）看不到 True，用残留的 pid 文件兜住：
+        #    stop() 会删掉 mcauto.pid，所以"文件还在 + 进程没了"就是崩溃。
+        stale_pid = (not running) and inst.pid_path.is_file() and not self._marked_stopped(inst)
+        if (prev and not running) or stale_pid:
             self._was_running[name] = False
             if name in self._stopping:
                 return
@@ -214,12 +217,40 @@ class Supervisor:
                 else:
                     self.log("info", name, "已手动停止")
                 return
+            if stale_pid:
+                # 清掉残留：不然下一轮巡检还会把它当成一次新的崩溃
+                try:
+                    inst.pid_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if pol.auto_restart and self._burst_ok(name, pol):
                 delay = max(0, pol.restart_delay)
                 self._restart_due[name] = now + delay
-                self.log("crash", name, f"进程意外退出，{delay}s 后自动重启")
+                # 关键：排一次就记一次。原来只在内存看门狗和定时重启里记，
+                # 崩溃重启从来不记 → "1 小时最多 N 次"这条限制形同不存在。
+                self._note_burst(name)
+                used = len(self._burst.get(name, []))
+                self.log(
+                    "crash",
+                    name,
+                    f"进程意外退出，{delay}s 后自动重启（1 小时内第 {used}/{pol.restart_burst} 次）",
+                )
             else:
-                self.log("warn", name, "进程意外退出，但自动重启被关闭或次数超过上限")
+                if not pol.auto_restart:
+                    self.log("warn", name, "进程意外退出；自动重启已关闭，不再拉起")
+                else:
+                    used = len(self._burst.get(name, []))
+                    self.log(
+                        "warn",
+                        name,
+                        f"进程意外退出；1 小时内已重启 {used} 次，达到上限，不再自动拉起。"
+                        "修好原因后在面板点「启动」",
+                    )
+                    # 光记一句"不重启了"没用，得把原因也存下来，用户回来才看得到
+                    try:
+                        inst.explain_failure(0, save=True)
+                    except Exception:  # noqa: BLE001 - 诊断失败不能影响守护进程
+                        pass
 
         # 2) 到点重启
         due = self._restart_due.get(name)
