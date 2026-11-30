@@ -48,8 +48,6 @@ from .manager import (
 )
 from .rcon import RconClient
 from .stats import process_stats, system_cpu_percent, system_stats
-from .webui import CSS, HTML
-from .webui_js import JS
 
 __all__ = ["create_app", "serve"]
 
@@ -434,13 +432,26 @@ def create_app(
     # -- 页面 ------------------------------------------------------
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
+        """这一版没有网页面板了。
+
+        界面在 `mcauto.exe` 里（Rune 原生窗口），本服务只提供 HTTP API 给客户端用。
+        留这一个说明页，是为了让"顺手用浏览器打开 8413"的人知道去哪里找界面。
+        """
         return (
-            "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<title>mcauto 控制台</title>"
-            f"<style>{CSS}</style></head><body>"
-            f"{HTML}<script>{JS}</script></body></html>"
+            "<!doctype html><meta charset=utf-8><title>mcauto</title>"
+            "<style>body{background:#0b0d10;color:#e8eaf0;font:15px/1.7 system-ui,"
+            "sans-serif;display:flex;align-items:center;justify-content:center;"
+            "height:100vh;margin:0}main{max-width:520px;padding:28px 32px;"
+            "border:1px solid #ffffff1a;border-radius:14px;background:#ffffff08}"
+            "code{background:#ffffff12;padding:1px 6px;border-radius:5px}"
+            "p.muted{color:#a7adba;font-size:13px}</style>"
+            "<main><h2 style=\"margin:0 0 10px\">这一版没有网页面板</h2>"
+            "<p>界面在 <code>mcauto.exe</code> 里（原生窗口）。这个端口只提供 HTTP API，"
+            "给客户端自己用。</p>"
+            "<p class=\"muted\">在服务器上用命令行也没问题："
+            "<code>mcauto web --port 8413</code> 起的是同一个服务。</p></main>"
         )
+
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
