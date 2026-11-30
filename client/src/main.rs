@@ -38,7 +38,7 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.18.0";
+const VERSION: &str = "1.19.0";
 
 const SIDEBAR_W: f32 = 236.0;
 const RAIL_W: f32 = 134.0;
@@ -175,6 +175,8 @@ struct State {
     focus: Arc<Mutex<(usize, usize)>>,
     /// 鼠标正悬停在刻度栏第几项（液体金属的放大/提亮都看它）
     hover_rail: Option<usize>,
+    /// 侧边栏是否展开：默认只留一条 10pt 的边，鼠标压上去才整块滑出来
+    side_open: bool,
     /// 覆盖层里选的是"在线"还是"离线"
     launch_online: bool,
     selected: usize,
@@ -204,17 +206,20 @@ fn tab_fetches(tab: usize) -> &'static [(&'static str, &'static str)] {
             ("plugins", "/api/instances/{name}/plugins"),
             ("recommend", "/api/instances/{name}/recommend"),
         ],
+        // 体检 / 启动审计 / 跑分都放在「工具」页（它们就是工具，不是托管策略）
+        // 顺序有讲究：/tools 要统计几千个文件（常见十几秒），放最前面会把整轮轮询拖住，
+        // 后面几个快接口就一直拿不到数据。快接口在前，慢的垫底。
         4 => &[
-            ("tools", "/api/instances/{name}/tools"),
+            ("gb", "/api/geekbench"),
+            ("audit", "/api/instances/{name}/startup-audit?tail=400"),
+            ("diagnose", "/api/instances/{name}/diagnose?public=false"),
             ("memory", "/api/instances/{name}/memory"),
+            ("tools", "/api/instances/{name}/tools"),
         ],
         5 => &[
             ("host", "/api/host"),
             ("backups", "/api/instances/{name}/backups"),
             ("policy", "/api/instances/{name}/policy"),
-            ("diagnose", "/api/instances/{name}/diagnose?public=false"),
-            ("audit", "/api/instances/{name}/startup-audit?tail=400"),
-            ("gb", "/api/geekbench"),
         ],
         6 => &[
             ("detail", "/api/instances/{name}"),
@@ -253,6 +258,7 @@ fn spawn_page_poller(state: Arc<Mutex<Shared>>, waker: Waker, focus: Arc<Mutex<(
             };
             if let Some(name) = name {
                 let mut got: HashMap<String, Value> = HashMap::new();
+                trace(&format!("page tab={tab} sel={sel} name={name}"));
                 for (key, path) in tab_fetches(tab) {
                     let path = path.replace("{name}", &name);
                     if let Ok((200, body)) = http_get(&path) {
@@ -774,10 +780,52 @@ fn card_geekbench(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
         }));
     }
     rows.push(buttons);
-    card("tl-gb", t, "跑分（LeGeekbench）", "Linux 走官方脚本；Windows 用自带跑分", accent, 796.0, rows)
+    card(
+        "tl-gb",
+        t,
+        "跑分（Geekbench）",
+        "Windows 用官方 CLI，Linux 走 LeGeekbench",
+        accent,
+        796.0,
+        rows,
+    )
 }
 
 /// 卸载卡：写脚本挂后台，本程序先退，脚本再删。
+fn card_datadir(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
+    let page = snap.pages.get("datadir");
+    let cur = page
+        .map(|v| s_of(v, "data_dir"))
+        .unwrap_or_else(|| "还没拿到".to_string());
+    let mut rows = col().w_full().gap(6.0);
+    rows = rows.child(kv(t, "当前目录", cur));
+    rows = rows.child(note(
+        t,
+        "存档、备份、Java、缓存全在这个目录下。换盘走的是「先整个复制过去、再改指向」，中途失败不会丢东西。",
+    ));
+    let mut quick = row().w_full().gap(8.0);
+    for (key, target) in [("dd-d", "D:\\mcauto"), ("dd-e", "E:\\mcauto")] {
+        let body = format!("{{\"path\":\"{}\",\"move\":true}}", target);
+        quick = quick.child(
+            chip(target, false, t, accent)
+                .key(key)
+                .on_press(move |s: &mut State| {
+                    s.queue_cmd("/api/datadir", &body, "改数据目录");
+                }),
+        );
+    }
+    rows = rows.child(quick);
+    card(
+        "set-datadir",
+        t,
+        "数据目录",
+        "换盘时整包搬过去",
+        accent,
+        392.0,
+        vec![rows],
+    )
+}
+
 fn card_uninstall(t: &tok::Theme, accent: Color) -> El {
     let rows = vec![
         kv(t, "会删掉", "程序目录（exe / py / vendor）".to_string()),
@@ -801,7 +849,28 @@ fn page_tools(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&Serv
     let name = server.map(|s| s.name.clone()).unwrap_or_default();
     let Some(_srv) = server else { return need_server(t) };
     let Some(tools) = page_of(snap, "tools") else {
-        return page_root(vec![card("tl-loading", t, "工具", "", accent, 560.0, vec![empty(t, "正在统计磁盘/端口…")])]);
+        // 磁盘/端口还没回来时，先把体检、启动审计、跑分三张卡画出来——
+        // 这三样不依赖 /tools，早早退掉会让用户以为新功能没做。
+        let _ = &snap;
+        let name = server.map(|s| s.name.clone()).unwrap_or_default();
+        let mut cards = vec![card(
+            "tl-loading",
+            t,
+            "工具",
+            "",
+            accent,
+            560.0,
+            vec![empty(t, "正在统计磁盘/端口…")],
+        )];
+        cards.push(
+            row()
+                .gap(12.0)
+                .w_full()
+                .child(card_diagnose(snap, t, accent, &name))
+                .child(card_audit(snap, t, accent)),
+        );
+        cards.push(card_geekbench(snap, t, accent));
+        return page_root(cards);
     };
     let mut disk = vec![kv(t, "目录", hb(n_of(tools, "disk.used")))];
     let sizes = walk(tools, "sizes").and_then(|v| v.as_object());
@@ -943,7 +1012,11 @@ fn page_settings(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&S
             .child(card("st-inst", t, "实例设置", "", accent, 404.0, inst))
             .child(card("st-props", t, "服务器属性", "只读", accent, 404.0, props)),
         card("st-upd", t, "关于与更新", &format!("v{VERSION}"), accent, 820.0, upd),
-            card_uninstall(t, accent),
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(card_datadir(snap, t, accent))
+                .child(card_uninstall(t, accent)),
     ])
 }
 
@@ -1169,6 +1242,25 @@ fn demo_pages() -> HashMap<String, Value> {
          "sample": "Error occurred during initialization of VM / Initial heap size set to a larger value than the maximum heap size",
          "fixes": ["把堆内存改成合理的值（见 设置 → 实例设置）", "如果 jvm 参数里手写过 -Xmx，命令里已经按堆内存统一处理"]}
     ]}));
+    m.insert(
+        "balloon".into(),
+        json!({
+            "virt": {"is_vm": true, "hypervisor": "KVM", "balloon": true,
+                     "balloon_name": "virtio_balloon", "title": "KVM · virtio_balloon",
+                     "note": "", "howto": ""},
+            "steps": [
+                {"side": "宿主", "title": "开启动态内存", "detail": "Proxmox / virsh 里把 balloon 调到内存的 80%，留 20% 给回收。", "cmd": ""},
+                {"side": "客户机", "title": "JVM 别把堆钉死", "detail": "堆用 -Xms==-Xmx 钉满时，空闲页都在 JVM 手里，气球收不到。", "cmd": "mcauto memory --elastic"},
+                {"side": "客户机", "title": "留出可回收余量", "detail": "堆上限压到物理内存的 60%~70%。", "cmd": "mcauto memory"}
+            ],
+            "why": ""
+        }),
+    );
+    m.insert(
+        "datadir".into(),
+        json!({"data_dir": "D:\\mcauto", "pointer": "C:\\Users\\Administrator\\.mcauto\\location.json",
+               "servers": "D:\\mcauto\\servers", "exists": true}),
+    );
     m.insert("gb".into(), json!({"ok": false, "why": "LeGeekbench 是 Linux 脚本（bash + wget + tar），Windows 上没有可用 CLI；这一台请用「跑分」页的自带跑分（一次性世界 2400 实体看 MSPT）。",
         "versions": {}, "running": {"running": false, "version": "", "tail": []},
         "history": [{"version": "6", "single": 2140, "multi": 8750, "url": "https://browser.geekbench.com/v6/cpu/1471", "at": "2026-11-30 22:10"}]}));
@@ -1215,7 +1307,7 @@ impl State {
 /// 少一个依赖就少一份 C 工具链的麻烦。
 fn http_get(path: &str) -> Result<(u16, String), String> {
     let mut stream = TcpStream::connect("127.0.0.1:8413").map_err(|e| format!("连不上面板：{e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8413\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
@@ -1239,7 +1331,7 @@ fn http_post_json(path: &str, body: &str) -> Result<(u16, String), String> {
 
 fn http_post(path: &str) -> Result<(u16, String), String> {
     let mut stream = TcpStream::connect("127.0.0.1:8413").map_err(|e| format!("连不上面板：{e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8413\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
@@ -1690,14 +1782,44 @@ fn glass_sheet(pal: &Pal, radius: f32, blur: f32) -> El {
         .radius(radius)
         .continuous_corners()
         .clip_rounded(radius)
-        .fill(pal.glass)
+        .fill(Color::WHITE.alpha(0.018))
         .border(1.0, Color::WHITE.alpha(0.07))
         .backdrop_blur(blur)
         .box_shadow(Shadow::core_animation(0.0, 1.0, 2.0, Color::BLACK.alpha(0.35)))
         .box_shadow(Shadow::core_animation(0.0, 12.0, 24.0, Color::BLACK.alpha(0.30)))
 }
 
+/// 侧边栏：默认收成一条 10pt 的发丝边，鼠标压上去整块展开。
+/// 这样做不是"炫技"——服务器一多，列表会吃掉主区域的宽度，而真正天天看的是控制台。
 fn sidebar(s: &State, snap: &Shared, t: &tok::Theme, accent: Color, pal: &Pal) -> El {
+    if !s.side_open {
+        return col()
+            .key("side-edge")
+            .w(12.0)
+            .h_full()
+            .center()
+            .gap(4.0)
+            .fill(Color::WHITE.alpha(0.03))
+            .backdrop_blur(20.0)
+            .on_hover_change(|st: &mut State, over, _tx| {
+                if over {
+                    st.side_open = true;
+                }
+            })
+            .child(el().w(1.0).h(120.0).radius(0.5).fill(Color::WHITE.alpha(0.35)))
+            // 三个小圆点当"把手"：一条发丝线太容易被当成边框，看不出这里能拉出来。
+            .child(el().size(3.0, 3.0).radius(1.5).fill(Color::WHITE.alpha(0.5)))
+            .child(el().size(3.0, 3.0).radius(1.5).fill(Color::WHITE.alpha(0.5)))
+            .child(el().size(3.0, 3.0).radius(1.5).fill(Color::WHITE.alpha(0.5)));
+    }
+    sidebar_inner(s, snap, t, accent, pal).on_hover_change(|st: &mut State, over, _tx| {
+        if !over {
+            st.side_open = false;
+        }
+    })
+}
+
+fn sidebar_inner(s: &State, snap: &Shared, t: &tok::Theme, accent: Color, pal: &Pal) -> El {
     let mut list = col().key("servers").w_full().gap(2.0);
     for (index, server) in snap.servers.iter().enumerate() {
         let on = index == s.selected;
@@ -1783,7 +1905,7 @@ fn sidebar(s: &State, snap: &Shared, t: &tok::Theme, accent: Color, pal: &Pal) -
         .padding(tok::space::S3)
         .gap(tok::space::S3)
         .fill(pal.glass)
-        .backdrop_blur(14.0)
+        .backdrop_blur(26.0)
         .child(
             row()
                 .w_full()
@@ -3039,7 +3161,7 @@ fn main() {
                     ("preflight".into(), "ok".into(), "vendor · jar 3 · 轮子 28 · JDK 1".into()),
                     ("python".into(), "ok".into(), "3.12.10（包内自带）python.exe".into()),
                     ("deps".into(), "ok".into(), "用包里的轮子装好了，全程没联网".into()),
-                    ("core".into(), "skip".into(), "已经是 1.18.0，跳过".into()),
+                    ("core".into(), "skip".into(), "已经是 1.19.0，跳过".into()),
                     ("java".into(), "busy".into(), "找 Java 21…".into()),
                     ("panel".into(), "waiting".into(), "".into()),
                     ("open".into(), "waiting".into(), "".into()),
@@ -3059,24 +3181,36 @@ fn main() {
         ..AppSpec::new("mcauto", (1180.0, 760.0), || unreachable!("init 在 App::init 里给"), view)
     };
     App::new(spec)
-        .init(move || State {
-            shared: Arc::clone(&shared_for_state),
-            cursor: Arc::clone(&cursor_for_state),
-            focus: Arc::clone(&focus_for_state),
-            selected: 0,
-            hover_rail: None,
-            launch_online: std::env::var("MCAUTO_CLIENT_MODE")
-                .map(|v| v == "online")
-                .unwrap_or(false),
-            // 出图/自测时可以用 MCAUTO_CLIENT_TAB=1..9 直接落到某个页签
-            tab: std::env::var("MCAUTO_CLIENT_TAB")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0),
-            seen_stamp: 0,
-            seen_selected: usize::MAX,
-            seen_tab: usize::MAX,
-            static_mode,
+        .init(move || {
+            let st = State {
+                shared: Arc::clone(&shared_for_state),
+                cursor: Arc::clone(&cursor_for_state),
+                focus: Arc::clone(&focus_for_state),
+                selected: 0,
+                hover_rail: None,
+                // 默认收起：少一点视觉噪音，把宽度让给控制台
+                side_open: std::env::var("MCAUTO_CLIENT_SIDE")
+                    .map(|v| v != "closed")
+                    .unwrap_or(false),
+                launch_online: std::env::var("MCAUTO_CLIENT_MODE")
+                    .map(|v| v == "online")
+                    .unwrap_or(false),
+                // 出图/自测时可以用 MCAUTO_CLIENT_TAB=1..9 直接落到某个页签
+                tab: std::env::var("MCAUTO_CLIENT_TAB")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0),
+                seen_stamp: 0,
+                seen_selected: usize::MAX,
+                seen_tab: usize::MAX,
+                static_mode,
+            };
+            // 页面轮询线程读的是 State.focus；用 MCAUTO_CLIENT_TAB 直接落到某页时没人点过页签，
+            // focus 还停在 (0,0) → 轮询器以为在看控制台，永远不拉数据。这里先对齐。
+            if let Ok(mut f) = st.focus.lock() {
+                *f = (st.tab, st.selected);
+            }
+            st
         })
         .run();
 }
