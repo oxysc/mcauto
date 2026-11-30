@@ -60,11 +60,20 @@ class RconClient:
         if resp_id != 1:
             self.close()
             raise RconError(f"RCON 登录响应异常 (id={resp_id})")
-        # 吃掉登录时的探测包
+        # 吃掉登录时的探测包。
+        # 注意：**原版/Paper 其实不发这个包**，所以这里只能等很短时间。
+        # 早先这里用了整个 timeout（10 秒），结果是每条 `Instance.send()` 都要
+        # 白等 10 秒 —— 跑分时刷 200 只实体要 33 分钟，日志里能看到每次命令
+        # 间隔正好 10 秒。探测包本来就是个可选的兼容性动作，50ms 足够。
+        previous = self._sock.gettimeout()
+        self._sock.settimeout(0.05)
         try:
             self._recv()
-        except (socket.timeout, RconError):
+        except (socket.timeout, RconError, OSError):
             pass
+        finally:
+            if self._sock is not None:
+                self._sock.settimeout(previous)
 
     def close(self) -> None:
         if self._sock is not None:
