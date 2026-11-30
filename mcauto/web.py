@@ -32,7 +32,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from . import config
-from . import crash, geekbench as gb_mod, host as host_mod, memory as memory_mod, modrinth, rcon, tunnel
+from . import crash, gpu as gpu_mod, geekbench as gb_mod, host as host_mod, memory as memory_mod, modrinth, rcon, tunnel
 from . import uninstall as uninstall_mod
 from . import update as update_mod
 from .webui import CSS, HTML
@@ -562,6 +562,13 @@ def create_app(
     @app.post("/api/memory/balloon")
     def api_balloon_apply() -> dict[str, Any]:
         return memory_mod.apply_balloon(settings)
+
+
+    @app.get("/api/gpu")
+    def api_gpu() -> dict[str, Any]:
+        """有没有 GPU 渲染能力（窗口模式靠它）。"""
+
+        return gpu_mod.detect()
 
 
     @app.get("/api/update")
