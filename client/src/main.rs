@@ -30,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rune::tok::{self, type_};
-use rune::{App, AppSpec, Color, Cx, El, Shadow, TextStyle, Waker, col, el, row, spacer, text};
+use rune::{App, AppSpec, CloseResponse, Color, Cx, El, Shadow, TextStyle, Tx, Waker, col, el, row, spacer, text};
 use serde_json::Value;
 
 // ---------------------------------------------------------------- 常量
@@ -43,7 +43,7 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.22.1";
+const VERSION: &str = "1.22.2";
 
 const SIDEBAR_W: f32 = 236.0;
 const RAIL_W: f32 = 134.0;
@@ -117,7 +117,7 @@ struct Shared {
 
 /// 一键开服的进度。客户端第一次启动、或者面板连不上时，会自己把
 /// `python -m mcauto.launcher --format tsv` 拉起来，把八个阶段画在窗口里。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Launch {
     /// 要不要显示这个覆盖层
     open: bool,
@@ -137,6 +137,23 @@ struct Launch {
     tried: bool,
     /// 开服完成后打开哪个界面：0 窗口（Rune）/ 1 网页（H5）/ 2 终端（TUI）。
     mode: u8,
+}
+
+impl Default for Launch {
+    fn default() -> Self {
+        // open = true：**每次打开软件都先问"用哪种方式运行"**，不替用户做决定。
+        Self {
+            open: true,
+            busy: false,
+            requested: None,
+            stages: Vec::new(),
+            status: "先选一种运行方式，再点「开始开服」".into(),
+            url: String::new(),
+            failed: false,
+            tried: false,
+            mode: 0,
+        }
+    }
 }
 
 /// 和 `mcauto/launcher.py::STAGES` 一一对应，顺序也一样。
@@ -223,6 +240,7 @@ fn tab_fetches(tab: usize) -> &'static [(&'static str, &'static str)] {
         4 => &[
             ("gb", "/api/geekbench"),
             ("audit", "/api/instances/{name}/startup-audit?tail=400"),
+        ("gpu", "/api/gpu"),
             ("diagnose", "/api/instances/{name}/diagnose?public=false"),
             ("memory", "/api/instances/{name}/memory"),
             ("tools", "/api/instances/{name}/tools"),
@@ -1141,8 +1159,21 @@ fn page_info(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&Serve
 // ---------------------------------------------------------------- 无头场景的演示数据
 
 fn demo_pages() -> HashMap<String, Value> {
+    // 想验证"没有显卡时隐藏窗口模式"，把 MCAUTO_CLIENT_GPU 设成 none 即可（只影响演示数据）。
+    let demo_gpu = std::env::var("MCAUTO_CLIENT_GPU").map(|v| v == "none").unwrap_or(false);
+
+    /// MCAUTO_CLIENT_GPU=none 时演示"没有显卡"的样子。
+
     use serde_json::json;
     let mut m: HashMap<String, Value> = HashMap::new();
+    m.insert(
+        "gpu".to_string(),
+        if demo_gpu {
+            serde_json::json!({"ok": false, "kind": "none", "reason": "演示：这台机器没有 /dev/dri 也没有显卡驱动"})
+        } else {
+            serde_json::json!({"ok": true, "kind": "hardware", "name": "NVIDIA GeForce RTX 4070 Ti", "reason": ""})
+        },
+    );
     m.insert(
         "pack".into(),
         json!({"name": "Cobblemon Official Modpack [Fabric]", "slug": "cobblemon-fabric",
@@ -2666,12 +2697,33 @@ fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
     };
 
     // 三种打开方式：窗口（本程序）/ 网页（H5）/ 终端（TUI）。
-    // 60% 键盘没有方向键，所以这里全是可点的卡片，不依赖任何快捷键。
-    let modes = [
-        (0u8, "窗口", "原生渲染（Rune）"),
-        (1u8, "网页", "浏览器里开 H5 面板"),
-        (2u8, "终端", "纯文字，没有显卡也能用"),
-    ];
+    // 有没有 GPU 渲染能力由面板的 /api/gpu 告知（Rune 走的是 D3D12 / Vulkan）。
+    // 没有就**不摆出"窗口"这张卡**——摆出来只会让人点了等一屏黑。
+    let gpu_ok = snap
+        .pages
+        .get("gpu")
+        .and_then(|v| v.get("ok"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let gpu_why = snap
+        .pages
+        .get("gpu")
+        .and_then(|v| v.get("reason"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let modes: Vec<(u8, &str, &str)> = if gpu_ok {
+        vec![
+            (0u8, "窗口", "原生渲染（Rune）"),
+            (1u8, "网页", "浏览器里开 H5 面板"),
+            (2u8, "终端", "纯文字，没有显卡也能用"),
+        ]
+    } else {
+        vec![
+            (1u8, "网页", "浏览器里开 H5 面板"),
+            (2u8, "终端", "纯文字，没有显卡也能用"),
+        ]
+    };
     let mut mode_row = row().w_full().gap(8.0);
     for (value, title, desc) in modes {
         let on = snap.launch.mode == value;
@@ -2838,7 +2890,32 @@ fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
         )
         .child(modes)
         .child(mode_row)
-        .child(rows)
+        .child(if gpu_ok {
+            col().w_full().h(0.0)
+        } else {
+            col()
+                .w_full()
+                .padding(9.0)
+                .gap(2.0)
+                .radius(8.0)
+                .continuous_corners()
+                .fill(Color::WHITE.alpha(0.03))
+                .border(1.0, Color::WHITE.alpha(0.08))
+                .child(
+                    text("这台机器没有 GPU 渲染能力，窗口模式已隐藏")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(Color::WHITE.alpha(0.72)),
+                )
+                .child(
+                    text(if gpu_why.is_empty() {
+                        "用「网页」或「终端」都能把服务开起来。".to_string()
+                    } else {
+                        format!("用「网页」或「终端」都能把服务开起来。原因：{gpu_why}")
+                    })
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(Color::WHITE.alpha(0.5)),
+                )
+        })        .child(rows)
         .child(
             el()
                 .w_full()
@@ -2880,7 +2957,19 @@ fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
                 .center_y()
                 .child(spacer())
                 .child(
-                    chip("重新开一次", true, t, accent).on_press(|s: &mut State| {
+                    chip(
+                        if snap.launch.failed {
+                            "重新开一次"
+                        } else if snap.launch.stages.is_empty() {
+                            "开始开服"
+                        } else {
+                            "重开一次"
+                        },
+                        true,
+                        t,
+                        accent,
+                    )
+                    .on_press(|s: &mut State| {
                         let mode = if s.launch_online { "online" } else { "offline" };
                         let mut g = s.shared.lock().unwrap_or_else(|e| e.into_inner());
                         if !g.launch.busy {
@@ -3368,6 +3457,22 @@ fn run_launch(shared: Arc<Mutex<Shared>>, waker: Waker, mode: String) {
     waker();
 }
 
+
+/// 关窗时把服务器停干净：先 POST /api/stop-all，再 POST /api/shutdown 让面板自己退出。
+/// 都在后台线程里做，窗口该关就关，不阻塞 UI。
+fn shutdown_everything() {
+    thread::spawn(|| {
+        match http_post_json("/api/stop-all", "{}") {
+            Ok((code, _)) => eprintln!("[client] 关窗停服：stop-all HTTP {code}"),
+            Err(e) => eprintln!("[client] 关窗停服失败：{e}"),
+        }
+        match http_post_json("/api/shutdown", "{}") {
+            Ok((code, _)) => eprintln!("[client] 面板退出：HTTP {code}"),
+            Err(e) => eprintln!("[client] 面板退出失败：{e}"),
+        }
+    });
+}
+
 /// 盯着 `launch.requested` 的小线程：按钮只写一个字符串，真正的活在它这儿干。
 fn spawn_launch_watch(shared: Arc<Mutex<Shared>>, waker: Waker) {
     thread::spawn(move || loop {
@@ -3379,12 +3484,13 @@ fn spawn_launch_watch(shared: Arc<Mutex<Shared>>, waker: Waker) {
             } else if let Some(mode) = g.launch.requested.take() {
                 Some(mode)
             } else if !g.launch.tried && g.error.is_some() {
-                // 面板连不上 = 第一次跑：自己把开服流程拉起来（这就是"合成一个 exe"的意义）
+                // 连不上面板：**不再自动开跑**，只把选择器摆出来让人自己点。
+                // （用户明确要求"每次打开都先问用哪种方式运行"，自动开跑会把这个问题跳过去。）
                 g.launch.tried = true;
                 g.launch.open = true;
-                g.launch.status = "面板没起来，先跑一次开服流程…".into();
+                g.launch.status = "还没有在跑的服务，先在下面选一种方式".into();
                 g.stamp += 1;
-                Some(std::env::var("MCAUTO_CLIENT_MODE").unwrap_or_else(|_| "offline".into()))
+                None
             } else {
                 None
             }
@@ -3596,6 +3702,12 @@ fn main() {
         ..AppSpec::new("mcauto", (1180.0, 760.0), || unreachable!("init 在 App::init 里给"), view)
     };
     App::new(spec)
+        .on_close_request(|st: &mut State, _tx: &mut Tx| {
+            // 用户要的行为：关掉窗口 = 服务器也停。这里只负责"发起"，真正的请求在后台线程里跑。
+            let _ = st;
+            shutdown_everything();
+            CloseResponse::Close
+        })
         .init(move || {
             let st = State {
                 shared: Arc::clone(&shared_for_state),
