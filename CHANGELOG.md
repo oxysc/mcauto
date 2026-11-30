@@ -1,3 +1,22 @@
+## v1.15.0 — 面板有了原生窗口，一键开服用 Rune 重画
+
+**界面开始从浏览器搬进原生窗口。**
+
+- **原生客户端 `mcauto-client.exe`**：用 Rune（自带 GPU 渲染器）直接开窗口，走同一套本地 HTTP 接口，
+  后端 `web.py` 一行没动。已实现 控制台 / 设置 / 工具 三页，其余七页是占位（一页一页搬）。
+- **一键开服窗口重画**：原手写 Win32/GDI 版换成同一个 Rune 工程，八阶段回执、来源卡、渐变进度条行为不变。
+- **风格**：右侧刻度栏、苹果 squircle 连续圆角 + 竖向糖衣渐变按键、`backdrop_blur` 镜面玻璃、
+  顶部/底部金属渐变、六套配色（镜面·极光·樱雾·森野·琥珀·石墨，`MCAUTO_CLIENT_PALETTE` 切换）。
+- **修掉渲染层根因**：Rune 的 `Color` 是线性 sRGB，设计稿的 8 位色值必须过 `srgb_to_linear`
+  再塞进去，否则整幅画面会被抬亮一档（这也是之前"暗色不暗、玻璃像塑料"的原因）。
+- **客户端源码进仓库**：`client/`（`src/main.rs`、`Cargo.toml`、`README.md`、`fetch_rune.py`、
+  `shim/stacker/`）。Rune 本体是 56 MB 源码树，不塞仓库，用 `fetch_rune.py` 按钉死的 rev 抓取，
+  逐文件用 git blob sha1 校验（GitHub 的 tar/zip 端点在部分网络下会 `IncompleteRead`）。
+- **`shim/stacker`**：`rune-taffy` 依赖 `stacker::maybe_grow`，而它的 build.rs 要 MSVC `cl.exe`；
+  没有 MSVC 工具链的机器（xwin + lld-link 那套）会编译失败，换成本地 no-op 实现。
+- 修 `upload.py` 两个 bug：Release 标题写死成 1.13 的名字（改成取版本说明第一行）；
+  重复上传同名附件必然 422 `already_exists`（改成先比对字节数，相同跳过、不同删了重传）。
+
 # 更新日志
 
 按「你能感觉到什么」写，不是按 commit 写。
