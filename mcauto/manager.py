@@ -549,7 +549,18 @@ class Instance:
             print(f"  [warn] 等了 {timeout:.0f}s 还没看到启动完成标记，可能仍在加载")
         return False
 
-    def stop(self, *, timeout: float = 90.0, echo: bool = True) -> bool:
+    def stop(self, *, timeout: float = 90.0, echo: bool = True, mark: bool = True) -> bool:
+        """停服务器。
+
+        `mark=True` 表示"这是用户要停"，会在开始时留下 `mcauto.stopped` 标记，
+        托管守护进程看到它就不当成崩溃。内部重启（守护进程自己停-等-起）必须传
+        `mark=False`：否则守护进程自己写的标记会把它自己后面的判断搞乱。
+        """
+        # 先立牌子，再动手。早先是等进程真死了才写标记，于是中间那 10~30 秒的优雅关服窗口里
+        # 守护进程看到"不在运行 + 没标记" → 判定崩溃 → 排队重启，正好和用户的"停止"打架。
+        if mark:
+            self._mark_stopped()
+
         pid = self.pid()
         if pid is None:
             self.pid_path.unlink(missing_ok=True)
