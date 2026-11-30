@@ -1,0 +1,59 @@
+[package]
+name = "mcauto-client"
+version = "1.15.0"
+edition = "2024"
+
+# 只依赖一条：Rune 本体（git 上的 dev 分支，这里用 path 指到本地抓下来的源码树）。
+# default-features 关掉，只开用得上的几项：
+#   accessibility  —— 屏幕阅读器/UIAutomation 对接（Windows 上是系统级软件该有的东西）
+#   embedded-fonts —— 自带 Inter，免得依赖系统字体
+#   png            —— 截图/图标
+# 关掉的是 svg(resvg/tiny-skia)、ogg-audio(symphonia/opus)、hunspell、dbus、metal-backend，
+# 这些在 Windows 上要么用不到、要么纯占编译时间。
+[dependencies]
+# 只为了解析本地面板那几个 JSON；它本来就在 Rune 的依赖图里，不引入新的编译负担。
+serde_json = "1.0.154"
+rune = { path = "../../rune/crates/rune", default-features = false, features = [
+    "accessibility",
+    "embedded-fonts",
+    "png",
+    # 中文界面必须开：不开的话 Rune 的排版在遇到中日文时会 panic
+    # `ICU4X data error: No segmentation model for complex script: Chinese/Japanese`
+    # （ICU4X 的断行器没有 complex-script 模型）。开了它会把 ICU4X 的中日文词表链接进 exe
+    # （约 +1.9 MB），换来的是在任何 Windows 上都能确定性断行，也不依赖系统的 icu.dll。
+    "segmenter-dictionaries",
+] }
+
+# Rune 的几处上游补丁只存在于它仓库的 vendor/ 下（wgpu 的 naga 补丁、winit 的建窗补丁、
+# parley_engine 的排版补丁、accesskit 的 UIA 补丁）。cargo 不会从依赖那儿继承
+# [patch.crates-io]，必须在**本**工作区根上再写一遍，且指向同一份源码。
+[patch.crates-io]
+wgpu-hal = { path = "../../rune/vendor/wgpu-hal" }
+naga = { path = "../../rune/vendor/naga" }
+winit = { path = "../../rune/vendor/winit" }
+sctk-adwaita = { path = "../../rune/vendor/sctk-adwaita" }
+parley_engine = { path = "../../rune/vendor/parley_engine" }
+accesskit_windows = { path = "../../rune/vendor/accesskit_windows" }
+accesskit_macos = { path = "../../rune/vendor/accesskit_macos" }
+accesskit_atspi_common = { path = "../../rune/vendor/accesskit_atspi_common" }
+
+# 唯一一个"上游补丁也不管用"的依赖：stacker（被 rune-taffy 用来在深递归时扩栈）的
+# build.rs 走 cc-rs 编 psm 汇编，要求机器上有 MSVC 的 cl.exe。这台机器没有 MSVC
+# 工具链（Rust 侧靠 xwin 的 import lib + rust-lld 链接），所以换成本地 no-op 实现。
+# 见 shim/stacker/src/lib.rs 顶部说明。
+stacker = { path = "shim/stacker" }
+
+# Rune 自己的根 Cargo.toml 里写着：完整 debug info 会让一次测试构建吃到 18-23 GB 内存。
+# 这台机器 24 GB，必须照抄这条，否则中途 OOM。
+[[bin]]
+name = "mcauto-client"
+path = "src/main.rs"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+codegen-units = 16
