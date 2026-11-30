@@ -570,6 +570,21 @@ def _check_perf(rep: Report, inst: manager.Instance, settings: Settings) -> None
                           detail="大堆 + 长跑，泄漏类插件会把整机拖死；开个上限能自动重启。",
                           fix="托管页把「内存超限自动重启」设成物理内存的 80% 左右。",
                           auto="watchdog"))
+
+    # 7) 内存本身的账（堆钉死/配得太大/离堆内存比堆还多/气球驱动）
+    #    这些结论来自 memory.py，只在这里转成 Finding，别在两处各写一遍。
+    try:
+        from . import memory as memory_mod
+
+        for item in memory_mod.advice(inst):
+            _add(rep, Finding(
+                id=item["id"], group="perf", level=item["level"],
+                title=item["title"], detail=item["detail"], fix=item["fix"],
+                auto=item.get("auto") or "",
+            ))
+    except Exception as exc:  # noqa: BLE001 - 读 jcmd 失败不该让整个体检失败
+        _add(rep, Finding(id="memory", group="perf", level="info",
+                          title="内存账本读不出来", detail=str(exc)))
     return
 
 
@@ -768,6 +783,10 @@ def fix(inst: manager.Instance, settings: Settings, ids: list[str]) -> list[str]
                     except OSError:
                         pass
         done.append(f"已把 {moved} 个纯客户端 mod 改名成 .client-only（等于停用，随时能改回来）")
+
+    if "memory_elastic" in wanted:
+        from . import memory as memory_mod
+        done.extend(memory_mod.apply(inst, "elastic", log=lambda *_: None))
 
     if "port_auto" in wanted:
         # 只找一个能用的端口，不替用户决定要不要换
