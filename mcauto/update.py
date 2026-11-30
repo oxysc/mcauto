@@ -42,7 +42,9 @@ RELEASES_PAGE = f"https://github.com/{REPO}/releases"
 CACHE_SECONDS = 6 * 3600
 
 #: 资产命名约定（和 `_build_offline_pack.py` 对齐）
+# 发布时挂两个资产：能直接跑的离线包（首选）与源码快照（回退）。
 ASSET_WINDOWS = "mcauto-offline-{version}-windows-x64.zip"
+ASSET_WINDOWS_FALLBACK = "mcauto-win-{version}.zip"
 ASSET_LINUX = "mcauto-offline-{version}-linux-x64.tar.gz"
 
 #: 升级包的暂存目录名，放在包根旁边
@@ -119,15 +121,19 @@ def _pick_asset(release: dict[str, Any], version: str) -> dict[str, Any] | None:
     if not isinstance(assets, list):
         return None
     wanted = platform_asset(version)
+    fallback = ASSET_WINDOWS_FALLBACK.format(version=version) if os.name == "nt" else ""
+    ordered = [name for name in (wanted, fallback) if name]
     for asset in assets:
-        if isinstance(asset, dict) and asset.get("name") == wanted:
+        if isinstance(asset, dict) and str(asset.get("name") or "") in ordered:
             return asset
-    keys = ("windows",) if os.name == "nt" else ("linux",)
+    keys = ("windows", "win") if os.name == "nt" else ("linux",)
     arch = platform.machine().lower()
     for asset in assets:
         if not isinstance(asset, dict):
             continue
         name = str(asset.get("name") or "").lower()
+        if not name.endswith((".zip", ".tar.gz")):
+            continue
         if any(key in name for key in keys) and (arch in name or not arch):
             return asset
     return None
@@ -273,14 +279,29 @@ def download(
             return target
         target.unlink(missing_ok=True)
 
-    http.download(
-        str(url),
-        target,
-        size=int(asset["size"]) if asset.get("size") else None,
-        progress=progress,
-        label=str(name),
+    # GitHub 的 release 下载走 objects.githubusercontent.com，国内网络经常连不上
+    # （实测直连 20 秒超时，gh-proxy 1 MB/s）。所以按顺序试几个入口，谁通用谁。
+    # 想换成自己的镜像：export MCAUTO_UPDATE_MIRROR=https://your.mirror/
+    size = int(asset["size"]) if asset.get("size") else None
+    mirrors = [line.strip() for line in os.environ.get("MCAUTO_UPDATE_MIRROR", "").split(",") if line.strip()]
+    candidates = [str(url)]
+    for prefix in mirrors or ["https://gh-proxy.com/", "https://ghproxy.net/"]:
+        candidates.append(prefix.rstrip("/") + "/" + str(url))
+
+    last: Exception | None = None
+    for index, cand in enumerate(candidates, 1):
+        try:
+            if index > 1 and progress:
+                progress(f"直连不通，换第 {index} 个入口：{cand.split('/')[2]}")
+            http.download(cand, target, size=size, retries=1, progress=progress, label=str(name))
+            return target
+        except Exception as exc:  # noqa: BLE001 - 换下一个入口继续
+            last = exc
+            target.unlink(missing_ok=True)
+    raise RuntimeError(
+        f"下载升级包失败（试了 {len(candidates)} 个入口，最后一次：{last}）。"
+        "可以直接去 Releases 页手动下载离线包解压覆盖。"
     )
-    return target
 
 
 def unpack(archive: Path, pack_root: Path) -> Path:
@@ -297,7 +318,16 @@ def unpack(archive: Path, pack_root: Path) -> Path:
             # `filter="data"` 会拒绝绝对路径和 ../ 逃逸——升级包是从网上下的，
             # 这一层必须开着，不能为了省事传 filter="fully_trusted"。
             tf.extractall(dest, filter="data")
-    return _inner(dest)
+    root = _inner(dest)
+    # 关键一步：确认解出来的是"能直接跑"的包，而不是源码快照。
+    # 源码 zip 里只有 source/**，换上它 mcauto 就再也起不来了——宁可在这里
+    # 明确报错，也不要生成一个会把好程序换坏的升级脚本。
+    if not (root / "mcauto" / "__init__.py").is_file() and not (root / "mcauto.exe").is_file():
+        raise RuntimeError(
+            "下载到的包不是可运行的离线包（里面没有 mcauto/ 或 mcauto.exe，"
+            "看起来是源码快照）。请在 Releases 里手动下载 mcauto-offline-*-windows-x64.zip。"
+        )
+    return root
 
 
 def _inner(dest: Path) -> Path:
