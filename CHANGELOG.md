@@ -1,3 +1,18 @@
+## v1.20.1 — 自动更新真的能下下来了
+
+`v1.20.0` 里那条链路是"查得到、点不动"，这一版把下载也打通，顺手修了三个会让人以为"自动更新是假的"的问题：
+
+### 换不到包：Release 只挂了源码 zip
+- `upload.py` 现在挂两个资产：`mcauto-offline-<ver>-windows-x64.zip`（能直接跑）与 `mcauto-win-<ver>.zip`（源码快照）。
+- `update.py::_pick_asset` 按"离线包 → 源码 zip → 名字带平台关键字的压缩包"三级回退，不再只认一个写死的名字。
+
+### 下不下来：GitHub 直连在国内经常超时
+- 实测直连 `github.com/…/releases/download/…` 20 秒无响应，`gh-proxy.com` 1 MB/s。
+- `update.py::download` 按顺序试 `直连 → gh-proxy.com → ghproxy.net`，也可以用自己的：`MCAUTO_UPDATE_MIRROR=https://your.mirror/`（逗号分隔可写多个）。
+
+### 换上会坏：把源码包当升级包
+- `unpack()` 解完会检查里面到底有没有 `mcauto/__init__.py` 或 `mcauto.exe`；没有就报"这是源码快照，请手动下载离线包"，**绝不生成会把好程序换坏的脚本**。
+
 ## v1.20.0 — 自动更新走通，README 与截图重做
 
 ### 自动更新真的能用
