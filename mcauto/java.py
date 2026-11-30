@@ -19,10 +19,11 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 import zipfile
 from pathlib import Path
 
-from . import http
+from . import http, vendor
 from .config import ADOPTIUM_BINARY, Settings
 
 _VERSION_RE = re.compile(r'version "(\d+)(?:\.(\d+))?')
@@ -99,6 +100,11 @@ def _candidates(settings: Settings) -> list[Path]:
                 out.append(alt)
         elif path.is_file():
             out.append(path)
+
+    # 离线包自带的 JDK 排最前：VPS 上 Adoptium 往往只有几十 KB/s，
+    # 包里带了就不该再去下载一遍。
+    for exe in vendor.jdk_dirs():
+        add(exe)
 
     add(os.environ.get("JAVA_HOME"))
     add(os.environ.get("JDK_HOME"))
@@ -197,8 +203,75 @@ def _adoptium_platform() -> tuple[str, str]:
     return "linux", arch
 
 
+# 官方 API 会 302 到 GitHub Releases；从国内（尤其机房 VPS）实测只有 0.07 MB/s，
+# 190 MB 的 JDK 要下四十多分钟，用户等不下去。国内镜像同一文件实测 8.68 MB/s（快 120 倍）。
+# 镜像目录页直接给文件名，所以给一条"抓目录 → 拼 URL"的路，官方 API 只作最后兜底。
+#
+# 顺序按实测排：
+#   mirrors.cernet.edu.cn —— 联合镜像站，自动挑最近的校园镜像。Adoptium 目前还没进联邦（404），
+#                            放在最前面只是"进了就自动生效"，404 的代价只有一次请求。
+#   tuna / nju            —— 实测都带 Adoptium 目录，204 ms / 140 ms。
+#   huaweicloud           —— 目录页在，但没有文件链接，属于碰运气。
+ADOPTIUM_MIRRORS = (
+    "https://mirrors.cernet.edu.cn/Adoptium/{major}/jdk/{arch}/{os}/",
+    "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/{major}/jdk/{arch}/{os}/",
+    "https://mirrors.nju.edu.cn/adoptium/{major}/jdk/{arch}/{os}/",
+    "https://mirrors.huaweicloud.com/adoptium/{major}/jdk/{arch}/{os}/",
+)
+
+
+def _mirror_templates() -> tuple[str, ...]:
+    """MCAUTO_JDK_MIRROR 可以塞自己的镜像（用 {major}/{arch}/{os} 占位），塞了就只用它。"""
+    extra = os.environ.get("MCAUTO_JDK_MIRROR", "").strip()
+    if extra:
+        return tuple(part.strip() for part in extra.split(",") if part.strip())
+    return ADOPTIUM_MIRRORS
+
+
+def _version_key(name: str) -> tuple:
+    """从 OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz 抓出版本号排序。"""
+    m = re.search(r"hotspot_([\d._]+?)\.(?:tar\.gz|zip)$", name)
+    if not m:
+        return ()
+    return tuple(int(p) for p in re.findall(r"\d+", m.group(1)))
+
+
+def mirror_archives(major: int, os_name: str, arch: str) -> list[str]:
+    """从镜像目录页抓出该平台所有 JDK 归档，新的排前面。失败返回空列表。"""
+    suffix = ".zip" if os_name == "windows" else ".tar.gz"
+    tag = f"jdk_{arch}_{os_name}_hotspot"
+    found: list[str] = []
+    for template in _mirror_templates():
+        base = template.format(major=major, arch=arch, os=os_name)
+        try:
+            # 只试一次、短超时：镜像 404 是常态（联邦里没这个仓库），不该为它重试三遍。
+            html = http.get_bytes(base, timeout=8, retries=1, limit=400_000).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - 镜像挂了就换下一个
+            continue
+        links = re.findall(r'href="([^"]+)"', html)
+        names = [ln for ln in links if tag in ln and ln.endswith(suffix)]
+        if not names:
+            continue
+        names.sort(key=_version_key, reverse=True)
+        for name in names[:3]:
+            found.append(urllib.parse.urljoin(base, name))
+        if found:
+            break
+    return found
+
+
+def jdk_urls(major: int, os_name: str, arch: str) -> list[str]:
+    """按"镜像优先、官方兜底"给出候选下载地址。"""
+    urls = mirror_archives(major, os_name, arch)
+    urls.append(
+        f"{ADOPTIUM_BINARY}/{major}/ga/{os_name}/{arch}/jdk/hotspot/normal/eclipse"
+        f"?project=jdk&vendor=eclipse"
+    )
+    return urls
+
+
 def install_jdk(settings: Settings, major: int, log=print) -> Path:
-    """从 Adoptium 下载 Temurin JDK 到 settings.jdk_dir/<major>/。返回 java 路径。"""
+    """下载 Temurin JDK 到 settings.jdk_dir/<major>/。返回 java 路径。"""
     settings.ensure()
     target_dir = settings.jdk_dir / str(major)
     exe_name = "java.exe" if os.name == "nt" else "bin/java"
@@ -208,14 +281,24 @@ def install_jdk(settings: Settings, major: int, log=print) -> Path:
 
     os_name, arch = _adoptium_platform()
     suffix = "zip" if os_name == "windows" else "tar.gz"
-    url = (
-        f"{ADOPTIUM_BINARY}/{major}/ga/{os_name}/{arch}/jdk/hotspot/normal/eclipse"
-        f"?project=jdk&vendor=eclipse"
-    )
-    log(f"  下载 JDK {major} ({os_name}/{arch}) …")
+    urls = jdk_urls(major, os_name, arch)
+    log(f"  下载 JDK {major} ({os_name}/{arch}) … 候选 {len(urls)} 个源")
     target_dir.mkdir(parents=True, exist_ok=True)
+
     archive = settings.cache_dir / f"temurin-{major}-{os_name}-{arch}.{suffix}"
-    http.download(url, archive, timeout=180, progress=True, label=f"JDK {major}")
+    error: Exception | None = None
+    for index, url in enumerate(urls, 1):
+        host = urllib.parse.urlparse(url).netloc
+        try:
+            log(f"  [{index}/{len(urls)}] {host}")
+            http.download(url, archive, timeout=180, progress=True, label=f"JDK {major}")
+            break
+        except (RuntimeError, OSError) as exc:
+            error = exc
+            log(f"  这个源不行（{exc}），换下一个")
+            archive.unlink(missing_ok=True)
+    else:
+        raise RuntimeError(f"JDK {major} 所有下载源都失败，最后一个错误：{error}")
 
     if suffix == "zip":
         with zipfile.ZipFile(archive) as zf:
