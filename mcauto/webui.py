@@ -744,6 +744,54 @@ body.lite .perf{display:none}
   .side{display:none}
   .hwrap{padding:44px 18px}
 }
+
+/* ---- 新建服务器向导 ---- */
+/* 三步：选怎么建 → 填信息（每格都有单位/示例）→ 确认。 */
+/* 为什么不用一次性长表单：字段之间的依赖（装整合包就不用填 MC 版本）靠步骤表达最清楚 */
+.wizbar{display:flex;gap:6px;margin:2px 0 16px}
+.wizbar span{flex:1;height:3px;border-radius:999px;background:rgba(255,255,255,.09)}
+.wizbar span.on{background:linear-gradient(90deg,var(--acc),var(--acc2))}
+.wizbar span.done{background:rgba(139,92,246,.55)}
+.ways{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(232px,1fr))}
+.way{cursor:pointer;border:1px solid var(--line);border-radius:14px;padding:14px 15px;
+  background:rgba(255,255,255,.022);transition:border-color .2s,background .2s,transform .2s}
+.way:hover{border-color:rgba(139,92,246,.5);transform:translateY(-1px)}
+.way.on{border-color:rgba(139,92,246,.75);background:rgba(139,92,246,.10)}
+.way .wt{font-weight:640;font-size:13.5px;display:flex;align-items:center;gap:8px}
+.way .wd{font-size:11.5px;color:var(--dim2);line-height:1.6;margin-top:7px}
+.way .wl{margin-top:9px;font-size:11px;color:var(--dim2);font-family:var(--mono)}
+.way .wl b{color:#c4b5fd;font-weight:600}
+.unit{display:inline-block;padding:1px 6px;border-radius:6px;background:rgba(34,211,238,.12);
+  color:#8fe6f6;font-size:10.5px;font-family:var(--mono)}
+.live{font-size:11px;font-family:var(--mono);color:var(--dim2)}
+.live.ok{color:#7ff0cf}
+.live.bad{color:#ffb0b6}
+.sum{display:grid;gap:8px;font-size:12.5px}
+.sum .sr{display:flex;gap:10px;justify-content:space-between;border-bottom:1px dashed var(--line);padding-bottom:7px}
+.sum .sr b{font-family:var(--mono);font-weight:600}
+
+/* ---- 启动失败卡片 ---- */
+.crashcard{border:1px solid rgba(255,95,109,.34);background:rgba(255,95,109,.07);
+  border-radius:14px;padding:14px 16px;margin-bottom:12px}
+.crashcard h4{margin:0 0 6px;font-size:13.5px;color:#ffb0b6;display:flex;align-items:center;gap:8px}
+.crashcard .why{font-size:12px;color:#e7c9cc;line-height:1.65;white-space:pre-wrap}
+.crashcard ol{margin:10px 0 0 18px;padding:0;font-size:12px;color:var(--text);line-height:1.75}
+.crashcard .fixes{display:flex;gap:8px;flex-wrap:wrap;margin-top:11px}
+.crashcard details{margin-top:10px}
+.crashcard summary{cursor:pointer;font-size:11.5px;color:var(--dim2)}
+.crashcard pre{margin:8px 0 0;max-height:220px;overflow:auto;font-size:11px;line-height:1.6;
+  color:#9aa0bd;white-space:pre-wrap;word-break:break-all}
+
+/* ---- 发现页：横向分类行 ---- */
+.catrow{margin-bottom:16px}
+.catrow .ch{display:flex;align-items:baseline;gap:10px;margin-bottom:9px}
+.catrow .ch b{font-size:13px;font-weight:640}
+.catrow .ch small{color:var(--dim2);font-size:11.5px}
+.catrow .ch .more{margin-left:auto;font-size:11.5px;color:#c4b5fd;cursor:pointer}
+.hscroll{display:grid;grid-auto-flow:column;grid-auto-columns:266px;gap:11px;
+  overflow-x:auto;padding-bottom:8px;scroll-snap-type:x proximity}
+.hscroll::-webkit-scrollbar{height:8px}
+.hscroll .pack{scroll-snap-align:start}
 """
 
 HTML = r"""
