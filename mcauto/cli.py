@@ -1282,9 +1282,16 @@ def cmd_datadir(args, settings: Settings) -> int:
 def cmd_balloon(args, settings: Settings) -> int:
     """气球驱动：看清楚它现在能不能真回收内存，以及要怎么调。"""
     plan = memory_mod.balloon_plan(settings, instance=getattr(args, "instance", None))
+    # VirtInfo.as_dict() 的形状：is_vm / hypervisor / balloon（bool）/ balloon_name / …
+    # 这里以前按 {"vm": ..., "balloon": {"driver": ...}} 取，直接把 bool 当 dict 用了。
     virt = plan.get("virt") or {}
-    balloon = virt.get("balloon") or {}
-    print(f"虚拟化：{virt.get('vm') or '裸机'}　气球驱动：{balloon.get('driver') or '未检测到'}")
+    if virt.get("is_vm"):
+        where = f"虚拟机（{virt.get('hypervisor') or '未知平台'}）"
+    else:
+        where = "裸机"
+    driver = virt.get("balloon_name") or ""
+    shown = driver if virt.get("balloon") else "未检测到"
+    print(f"虚拟化：{where}　气球驱动：{shown}")
     if plan.get("why"):
         print(plan["why"])
     steps = plan.get("steps") or []
