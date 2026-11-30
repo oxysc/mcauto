@@ -898,6 +898,69 @@ def list_instances(settings: Settings) -> list[Instance]:
     return out
 
 
+def _cmdline_of(pid: int) -> str:
+    """读一个进程的命令行。读不到就返回空串（跨平台、不抛异常）。"""
+    try:
+        if os.name == "nt":
+            out = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command",
+                 f"(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine"],
+                capture_output=True, timeout=10,
+            ).stdout.decode("utf-8", "replace")
+            return out.strip()
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _java_pids() -> list[int]:
+    """这台机器上的 java 进程（不依赖 psutil）。"""
+    pids: list[int] = []
+    try:
+        if os.name == "nt":
+            out = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command",
+                 "Get-Process -Name java -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }"],
+                capture_output=True, timeout=15,
+            ).stdout.decode("utf-8", "replace")
+            pids = [int(x) for x in out.split() if x.strip().isdigit()]
+        else:
+            for entry in Path("/proc").iterdir():
+                if entry.name.isdigit() and (entry / "comm").exists():
+                    try:
+                        if (entry / "comm").read_text().strip() == "java":
+                            pids.append(int(entry.name))
+                    except OSError:
+                        pass
+    except Exception:  # noqa: BLE001
+        return []
+    return pids
+
+
+def kill_orphans(settings: Settings, *, force: bool = True) -> list[int]:
+    """杀掉仍然挂在某个实例目录下的 java 进程（"全部停止"用）。
+
+    只认命令里出现的实例目录，别的一律不动 —— 用户机器上可能还跑着别的东西。
+    """
+    servers = str(settings.servers_dir).rstrip("/\\").lower()
+    killed: list[int] = []
+    for pid in _java_pids():
+        line = _cmdline_of(pid).lower()
+        if not line or servers not in line:
+            continue
+        try:
+            if force and os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=10)
+            elif force:
+                os.kill(pid, 9)
+            else:
+                continue
+            killed.append(pid)
+        except Exception:  # noqa: BLE001
+            continue
+    return killed
+
+
 def get_instance(settings: Settings, name: str) -> Instance:
     path = settings.server_dir(name)
     if not path.is_dir():
