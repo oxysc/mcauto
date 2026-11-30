@@ -38,7 +38,7 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.20.0";
+const VERSION: &str = "1.20.1";
 
 const SIDEBAR_W: f32 = 236.0;
 const RAIL_W: f32 = 134.0;
@@ -3182,7 +3182,7 @@ fn main() {
                     ("preflight".into(), "ok".into(), "vendor · jar 3 · 轮子 28 · JDK 1".into()),
                     ("python".into(), "ok".into(), "3.12.10（包内自带）python.exe".into()),
                     ("deps".into(), "ok".into(), "用包里的轮子装好了，全程没联网".into()),
-                    ("core".into(), "skip".into(), "已经是 1.20.0，跳过".into()),
+                    ("core".into(), "skip".into(), "已经是 1.20.1，跳过".into()),
                     ("java".into(), "busy".into(), "找 Java 21…".into()),
                     ("panel".into(), "waiting".into(), "".into()),
                     ("open".into(), "waiting".into(), "".into()),
