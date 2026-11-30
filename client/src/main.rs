@@ -43,12 +43,12 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.22.0";
+const VERSION: &str = "1.22.1";
 
 const SIDEBAR_W: f32 = 236.0;
 const RAIL_W: f32 = 134.0;
 /// 折叠后只剩这么宽的一条（玻璃边）。
-const RAIL_STRIP: f32 = 14.0;
+const RAIL_STRIP: f32 = 22.0;
 
 const TOPBAR_H: f32 = 56.0;
 const TABS_H: f32 = 38.0;
@@ -1832,24 +1832,37 @@ fn glass_sheet(pal: &Pal, radius: f32, blur: f32) -> El {
 /// 这样做不是"炫技"——服务器一多，列表会吃掉主区域的宽度，而真正天天看的是控制台。
 fn sidebar(s: &State, snap: &Shared, t: &tok::Theme, accent: Color, pal: &Pal) -> El {
     if !s.side_open {
+        // 收起态：一条很窄的玻璃边 + 一个大箭头（鼠标碰上去就展开）。
+        // 注意它是"盖"在内容上的抽屉，不参与排版，所以收起/展开都不会让主页面缩放。
         return col()
             .key("side-edge")
-            .w(12.0)
+            .w(22.0)
             .h_full()
             .center()
-            .gap(4.0)
-            .fill(Color::WHITE.alpha(0.03))
-            .backdrop_blur(20.0)
+            .fill(Color::WHITE.alpha(0.012))
+            .backdrop_blur(48.0)
             .on_hover_change(|st: &mut State, over, _tx| {
                 if over {
                     st.side_open = true;
                 }
             })
-            .child(el().w(1.0).h(120.0).radius(0.5).fill(Color::WHITE.alpha(0.35)))
-            // 三个小圆点当"把手"：一条发丝线太容易被当成边框，看不出这里能拉出来。
-            .child(el().size(3.0, 3.0).radius(1.5).fill(Color::WHITE.alpha(0.5)))
-            .child(el().size(3.0, 3.0).radius(1.5).fill(Color::WHITE.alpha(0.5)))
-            .child(el().size(3.0, 3.0).radius(1.5).fill(Color::WHITE.alpha(0.5)));
+            .on_press(|st: &mut State| st.side_open = true)
+            // 一个明显能点的"抓手"：玻璃胶囊 + 大箭头，垂直居中
+            .child(
+                el()
+                    .key("side-handle")
+                    .w(18.0)
+                    .h(56.0)
+                    .radius(9.0)
+                    .center()
+                    .fill(Color::WHITE.alpha(0.10))
+                    .border(1.0, Color::WHITE.alpha(0.16))
+                    .child(
+                        text("\u{203a}")
+                            .font(TextStyle::new(22.0, 700.0))
+                            .color(Color::WHITE.alpha(0.92)),
+                    ),
+            );
     }
     sidebar_inner(s, snap, t, accent, pal).on_hover_change(|st: &mut State, over, _tx| {
         if !over {
@@ -1943,8 +1956,8 @@ fn sidebar_inner(s: &State, snap: &Shared, t: &tok::Theme, accent: Color, pal: &
         .h_full()
         .padding(tok::space::S3)
         .gap(tok::space::S3)
-        .fill(pal.glass)
-        .backdrop_blur(26.0)
+        .fill(Color::WHITE.alpha(0.010))
+        .backdrop_blur(44.0)
         .child(
             row()
                 .w_full()
@@ -1960,6 +1973,24 @@ fn sidebar_inner(s: &State, snap: &Shared, t: &tok::Theme, accent: Color, pal: &
                         .child(
                             text("Minecraft 服务端自动化")
                                 .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    el()
+                        .key("side-collapse")
+                        .role("button")
+                        .label("收起左侧栏")
+                        .size(26.0, 26.0)
+                        .radius(9.0)
+                        .center()
+                        .fill(Color::WHITE.alpha(0.06))
+                        .border(1.0, Color::WHITE.alpha(0.10))
+                        .on_press(|st: &mut State| st.side_open = false)
+                        .child(
+                            text("\u{2039}")
+                                .font(TextStyle::new(17.0, 700.0))
                                 .color(t.text_secondary),
                         ),
                 ),
@@ -2429,14 +2460,14 @@ fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
     // 折叠态：只留一条 14pt 的"玻璃边"，鼠标移上去才展开。
     // 这样任何页面都不会被它挤窄或挡住（之前设置页的卡片就被压到刻度栏下面）。
     if !s.rail_open {
+        // 收起态同理：18pt 玻璃边 + 一个大箭头，不占排版位置。
         return col()
             .key("rail-strip")
             .w(RAIL_STRIP)
             .h_full()
-            .center_y()
-            .gap(5.0)
-            .fill(Color::WHITE.alpha(0.008))
-            .backdrop_blur(40.0)
+            .center()
+            .fill(Color::WHITE.alpha(0.012))
+            .backdrop_blur(48.0)
             .on_press(|st: &mut State| st.rail_open = true)
             .on_hover_change(|st: &mut State, over, _tx| {
                 if over {
@@ -2445,15 +2476,18 @@ fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
             })
             .child(
                 el()
-                    .w(2.0)
-                    .h(64.0)
-                    .radius(1.0)
-                    .linear_gradient(0.0, metal_stops(Metal::Chrome, 0.55)),
-            )
-            .child(
-                text("\u{2039}")
-                    .font(TextStyle::new(11.0, 600.0))
-                    .color(t.text_secondary.alpha(0.55)),
+                    .key("rail-handle")
+                    .w(18.0)
+                    .h(56.0)
+                    .radius(9.0)
+                    .center()
+                    .fill(Color::WHITE.alpha(0.10))
+                    .border(1.0, Color::WHITE.alpha(0.16))
+                    .child(
+                        text("\u{2039}")
+                            .font(TextStyle::new(22.0, 700.0))
+                            .color(Color::WHITE.alpha(0.92)),
+                    ),
             );
     }
     let mut items = col().w_full().gap(2.0);
@@ -2560,7 +2594,28 @@ fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
         })
         // 选项组垂直居中：底部有版本号+金属条（约 38 高），上面垫同样高的一块，
         // 这样"居中"是整个窗口意义上的居中，而不是"去掉页脚后剩下那块"的居中。
-        .child(el().h(38.0))
+        .child(
+            row()
+                .w_full()
+                .child(el().grow(1.0))
+                .child(
+                    el()
+                        .key("rail-collapse")
+                        .role("button")
+                        .label("收起右侧栏")
+                        .size(26.0, 26.0)
+                        .radius(9.0)
+                        .center()
+                        .fill(Color::WHITE.alpha(0.06))
+                        .border(1.0, Color::WHITE.alpha(0.10))
+                        .on_press(|st: &mut State| st.rail_open = false)
+                        .child(
+                            text("\u{203a}")
+                                .font(TextStyle::new(17.0, 700.0))
+                                .color(t.text_secondary),
+                        ),
+                ),
+        )
         .child(col().w_full().grow(1.0).justify_center().child(items))
         .child(el().h(1.0).w_full().fill(Color::WHITE.alpha(0.07)))
         .child(
@@ -2900,24 +2955,47 @@ fn main_view(s: &State, _: &mut Cx<State>) -> El {
                 .linear_gradient(0.0, metal_h(&pal)),
         )
         .child(
-            row()
-                .key("frame")
+            el()
+                .key("stage")
                 .w_full()
                 .h_full()
-                .child(sidebar(s, &snap, &t, accent, &pal))
-                .child(el().w(1.0).h_full().fill(Color::WHITE.alpha(0.06)))
+                // 主内容铺满整个窗口。左/右两条侧边是 absolute 抽屉，"盖"在内容上，
+                // 收起或展开都不会让主页面重新排版（用户明确要的是覆盖，不是挤压）。
                 .child(
                     col()
+                        .key("content")
                         .grow(1.0)
                         .h_full()
                         .min_w(0.0)
+                        // 留出两条收起条的宽度（18），这样收起态文字不会被压在边上；
+                        // 这个内边距是常量，抽屉展开时只会"盖"上来，不会让内容重新排版。
+                        .px(18.0)
                         .child(topbar(server.as_ref(), &snap, &t, accent))
                         .child(el().h(1.0).w_full().fill(Color::WHITE.alpha(0.06)))
-                        .child(page)
+                        .child(el().grow(1.0).w_full().child(page))
                         .child(statusbar(server.as_ref(), &snap, &t)),
                 )
-                .child(el().w(1.0).h_full().fill(Color::WHITE.alpha(0.06)))
-                .child(rail(s, &t, &pal)),
+                .child(
+                    el()
+                        .key("drawer-left")
+                        .absolute(0.0, 0.0)
+                        .h_full()
+                        .child(sidebar(s, &snap, &t, accent, &pal)),
+                )
+                .child(
+                    el()
+                        .key("drawer-right")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .child(
+                            row()
+                                .w_full()
+                                .h_full()
+                                .child(el().grow(1.0))
+                                .child(rail(s, &t, &pal)),
+                        ),
+                ),
         )
 }
 
