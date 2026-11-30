@@ -355,7 +355,18 @@ function onScroll() {
   if (hero) hero.classList.toggle('shrunk', window.scrollY > 40);
 }
 
+/* 页面渲染的门卫：接口是异步的，数据回来时用户很可能已经点走了。
+   少了这一句，上一个页签的响应会把它自己的内容糊回 #body —— 表现就是
+   "点一下新页签，闪一下又回到上一页"。 */
+function onTab(tab) { return S.tab === tab; }
+
 function switchTab(k) {
+  // 点的是当前页签：只回到顶部，不重绘（重绘会重新触发淡入，看着像闪了一下）
+  const box0 = document.getElementById('body');
+  if (k === S.tab && box0 && box0.dataset.tab === k) {
+    box0.scrollTop = 0;
+    return;
+  }
   S.tab = k;
   // 还没选过服务器就点了具体页签：自动进第一台，别让用户对着"未选择服务器"发呆
   if (k !== 'home' && !S.info && (S.list || []).length) { enterServer(S.list[0].name); return; }
@@ -407,6 +418,8 @@ async function act(what) {
 /* ------------------------------------------------------------ 主渲染 */
 function render() {
   const body = $('#body');
+  // 记下"这一屏画的是哪个页签"，switchTab 用它判断是不是重复点击
+  if (body) body.dataset.tab = S.tab;
   // 首页不依赖"选中哪台服务器"：它就是选服务器的入口
   if (S.tab === 'home') {
     renderHome();
@@ -680,6 +693,7 @@ async function loadPlayers() {
 }
 
 function paintPlayers(r) {
+  if (!onTab('players')) return;
   const box = $('#plist');
   if (!box) return;
   r = r || (S.stats && S.stats.players) || {};
@@ -823,6 +837,7 @@ function fieldHtml(key, label, spec, tip, value) {
 }
 
 function renderSettings() {
+  if (!onTab('settings')) return;
   const i = S.info;
   if (!S.props) {
     $('#body').innerHTML = '<div class="empty">读取配置中…</div>';
@@ -1203,6 +1218,7 @@ async function loadHost() {
 }
 
 function renderHost() {
+  if (!onTab('host')) return;
   const box = $('#body');
   if (!box) return;
   const h = S.host || { alive: false, instances: [], events: [] };
@@ -1433,6 +1449,7 @@ async function loadMods(refresh) {
 }
 
 function renderPack(keep) {
+  if (!onTab('pack')) return;
   if ($('#packhero') && keep) { paintPack(); return; }
   $('#body').innerHTML = `
     <div id="packhero"></div>
@@ -1591,6 +1608,7 @@ async function loadTools() {
 }
 
 function renderTools(keep) {
+  if (!onTab('tools')) return;
   if ($('#toolsbox') && keep) { paintTools(); return; }
   $('#body').innerHTML = `
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
@@ -1720,6 +1738,7 @@ async function loadWorlds() {
 }
 
 function renderWorlds() {
+  if (!onTab('worlds')) return;
   const w = S.worlds;
   const mainName = (w && w.level_name) || 'world';
   const running = w && w.running;
@@ -1901,6 +1920,7 @@ async function loadPluginMarket(force) {
 }
 
 function renderPlugins() {
+  if (!onTab('plugins')) return;
   $('#body').innerHTML = `
     <div id="recbox"></div>
     <div class="grid" style="grid-template-columns:1fr 1fr;align-items:start">
@@ -2275,6 +2295,7 @@ async function showFrps() {
 }
 
 function renderTunnel(keep) {
+  if (!onTab('tunnel')) return;
   const box = document.getElementById('body');
   if (!box) return;
   if (!S.name) { box.innerHTML = '<div class="empty" style="padding:60px 20px">先选一台服务器</div>'; return; }
@@ -2399,6 +2420,7 @@ function diagScoreColor(p) {
 }
 
 function renderDoctor(keep) {
+  if (!onTab('doctor')) return;
   const box = $('#body');
   const scroll = box ? box.scrollTop : 0;
   const d = S.doctor;
@@ -2487,6 +2509,7 @@ async function loadTasks() {
 }
 
 function renderTasks() {
+  if (!onTab('tasks')) return;
   const box = $('#body');
   if (!box) return;
   if (!S.tasks.length) {
