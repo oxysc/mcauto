@@ -37,12 +37,78 @@ from . import backup as backup_mod
 from . import manager, policy as policy_mod
 from . import stats as stats_mod
 from .config import Settings
+from pathlib import Path
 
 TICK = 3.0
 # 实例目录 15 秒扫一次就够：新建/策略改动能接受这点延迟，而每次都读盘太浪费
 REFRESH_EVERY = 5
 # 公告倒计时档位（秒）。超过 announce 秒的档位不报，免得开局就念
 ANNOUNCE_LADDER = (300, 180, 120, 60, 30, 15, 10, 5)
+
+# "全部停止"落的开关：有这个文件，守护进程一律不动手（不自启、不重启、不看门狗）。
+# 为什么用文件而不是内存标志：``mcauto host`` 是独立进程，面板管不到它。
+PAUSED_NAME = "supervisor.paused"
+
+
+def paused_path(settings: Settings) -> Path:
+    return Path(settings.data_dir) / PAUSED_NAME
+
+
+def paused(settings: Settings) -> bool:
+    return paused_path(settings).is_file()
+
+
+def set_paused(settings: Settings, on: bool, *, why: str = "") -> None:
+    path = paused_path(settings)
+    if on:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().isoformat(timespec="seconds")
+        path.write_text(f"{stamp}\t{why}\n", encoding="utf-8")
+    else:
+        path.unlink(missing_ok=True)
+
+
+def stop_all(
+    settings: Settings,
+    *,
+    force: bool = False,
+    timeout: float = 25.0,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """停止一切：先挂起守护进程，再停所有实例，最后杀残留 java。
+
+    ``force=True`` 时对还不退的实例再补一刀（TerminateProcess / taskkill）。
+    """
+    set_paused(settings, True, why="全部停止")
+    stopped: list[str] = []
+    failed: list[str] = []
+    log("守护进程已挂起：不会再自启、重启或做定时任务")
+    for inst in manager.list_instances(settings):
+        name = inst.meta.name
+        if not inst.running:
+            continue
+        log(f"停止 {name} …")
+        try:
+            ok = inst.stop(timeout=timeout, echo=False)
+        except Exception as exc:  # noqa: BLE001
+            log(f"  停止 {name} 出错：{exc!r}")
+            ok = False
+        if ok:
+            stopped.append(name)
+        else:
+            failed.append(name)
+    killed = manager.kill_orphans(settings, force=True) if (force or failed) else []
+    if killed:
+        log(f"清理残留 java 进程：{', '.join(str(k) for k in killed)}")
+    if failed and not force:
+        log("有实例没在超时内退出；要强杀可以再点一次（force）")
+    return {
+        "paused": True,
+        "stopped": stopped,
+        "failed": failed,
+        "killed": killed,
+        "at": datetime.now().isoformat(timespec="seconds"),
+    }
 
 
 @dataclass
@@ -178,6 +244,9 @@ class Supervisor:
                     self._next_cron.pop(key, None)
 
     def tick_once(self) -> None:
+        # 用户点了"全部停止"：什么都不做，连自启都不做。
+        if paused(self.settings):
+            return
         self._ticks += 1
         if self._ticks % REFRESH_EVERY == 1 or not self._instances:
             self._refresh()
