@@ -421,6 +421,11 @@ def tui(port: int, mode: str | None = None, browser: bool = True) -> int:
             key = _read_key()
             if key in ("q", "\x03"):
                 return 0
+            # 60% 键盘没有方向键：数字键直接选（1 离线 / 2 在线），j/k 也能用。
+            if key in ("1", "2"):
+                choice = int(key) - 1
+                mode = "offline" if choice == 0 else "online"
+                break
             if key in ("up", "k"):
                 choice = (choice - 1) % len(options)
             elif key in ("down", "j"):
