@@ -12,12 +12,15 @@ from typing import Any, Iterable
 
 from . import (
     __version__,
+    geekbench as gb_mod,
+    host as host_mod,
     installer,
     java as java_mod,
     loaders,
     manager,
     modrinth,
     mrpack,
+    uninstall as uninstall_mod,
     update as update_mod,
 )
 from .config import Settings, app_dir, load_settings, save_settings
@@ -1133,6 +1136,23 @@ def build_parser() -> argparse.ArgumentParser:
     upg.add_argument("--yes", action="store_true", help="不问了，直接下")
     upg.add_argument("--json", action="store_true", help="输出 JSON（给脚本用）")
 
+    sa = sub.add_parser("stop-all", help="停止一切：所有服务器 + 守护进程 + 残留 java")
+    sa.add_argument("--force", action="store_true", help="不听话的实例直接强杀")
+    sa.add_argument("--json", action="store_true", help="输出 JSON（给脚本用）")
+
+    rs = sub.add_parser("resume", help="恢复守护进程（撤销 stop-all 的挂起）")
+    rs.add_argument("--json", action="store_true", help="输出 JSON（给脚本用）")
+
+    un = sub.add_parser("uninstall", help="卸载 mcauto（生成脚本，等本进程退出后删除）")
+    un.add_argument("--purge-data", action="store_true", help="连服务器实例、存档、备份一起删")
+    un.add_argument("--yes", action="store_true", help="不再确认")
+    un.add_argument("--dry-run", action="store_true", help="只打印计划，不动手")
+
+    gb = sub.add_parser("geekbench", help="跑 Geekbench（LeGeekbench，仅 Linux）；不带参数看历史")
+    gb.add_argument("version_pos", nargs="?", default="", help="5 / 6 / 7")
+    gb.add_argument("--version", dest="version", default="", help="5 / 6 / 7")
+    gb.add_argument("--json", action="store_true", help="输出 JSON（给脚本用）")
+
     vd = sub.add_parser("vendor", help="离线包状态：带没带 JDK/jar，装的时候还要不要下东西")
     vd.add_argument("--require", action="store_true", help="没有离线包时返回非 0（给安装脚本用）")
     vd.add_argument("--json", action="store_true", help="额外打印清单 JSON")
@@ -1187,7 +1207,79 @@ def cmd_upgrade(args: Any, settings: Settings) -> int:
     return 0
 
 
+def cmd_stop_all(args: Any, settings: Settings) -> int:
+    """停止一切：挂起守护进程、停所有实例、清残留 java。"""
+    result = host_mod.stop_all(settings, force=bool(getattr(args, "force", False)))
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print("守护进程已挂起（不会自启、重启、跑定时任务）")
+    print(f"停掉的服务器：{', '.join(result['stopped']) or '（本来就没在跑）'}")
+    if result["failed"]:
+        print(f"没停干净的：{', '.join(result['failed'])}（加 --force 强杀）")
+    if result["killed"]:
+        print(f"清理残留 java：{', '.join(str(k) for k in result['killed'])}")
+    return 0 if not result["failed"] else 1
+
+
+def cmd_resume(args: Any, settings: Settings) -> int:
+    """恢复守护进程。"""
+    host_mod.set_paused(settings, False)
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "paused": False}))
+    else:
+        print("守护进程已恢复：自启、崩溃重启、定时任务照常")
+    return 0
+
+
+def cmd_uninstall(args: Any, settings: Settings) -> int:
+    """卸载 mcauto。"""
+    if getattr(args, "dry_run", False):
+        info = uninstall_mod.plan(settings, purge_data=bool(getattr(args, "purge_data", False)))
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+    return uninstall_mod.run(
+        settings,
+        purge_data=bool(getattr(args, "purge_data", False)),
+        yes=bool(getattr(args, "yes", False)),
+    )
+
+
+def cmd_geekbench(args: Any, settings: Settings) -> int:
+    """看历史，或者跑一轮 Geekbench。"""
+    version = (getattr(args, "version", "") or getattr(args, "version_pos", "") or "").strip()
+    if not version:
+        info = gb_mod.describe(settings)
+        if getattr(args, "json", False):
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            return 0 if info.get("ok") else 1
+        if not info.get("ok"):
+            print(info.get("why", "这台机器上跑不了"))
+            return 1
+        print("可跑：Geekbench " + " / ".join(info["versions"]))
+        hist = info.get("history") or []
+        if not hist:
+            print("还没有成绩。跑一轮：mcauto geekbench 6")
+        for row in hist[:10]:
+            extra = f"  {row['url']}" if row.get("url") else ""
+            print(f"  {row['at']}  GB{row['version']}  单核 {row['single']}  多核 {row['multi']}{extra}")
+        return 0
+    try:
+        result = gb_mod.run(settings, version)
+    except Exception as exc:  # noqa: BLE001
+        print(f"跑分失败：{exc}")
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("single") or result.get("multi") else 1
+
+
 HANDLERS = {
+    "stop-all": cmd_stop_all,
+    "stopall": cmd_stop_all,
+    "resume": cmd_resume,
+    "uninstall": cmd_uninstall,
+    "geekbench": cmd_geekbench,
     "upgrade": cmd_upgrade,
     "search": cmd_search,
     "crawl": cmd_crawl,
