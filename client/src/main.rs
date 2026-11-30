@@ -38,7 +38,7 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.17.0";
+const VERSION: &str = "1.17.1";
 
 const SIDEBAR_W: f32 = 236.0;
 const RAIL_W: f32 = 134.0;
@@ -2067,6 +2067,26 @@ fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
                     },
                 )
                 .shadow(if on { 0.0 } else { 0.0 }, if on { 8.0 } else { 0.0 }, Color::BLACK.alpha(0.35))
+                // 刻度：选中最长最亮，悬停次之，平时只是一条淡的
+                .child(
+                    el()
+                        .w(2.0)
+                        .h(if on {
+                            15.0
+                        } else if hot {
+                            11.0
+                        } else {
+                            8.0
+                        })
+                        .radius(1.0)
+                        .linear_gradient(
+                            1.5708,
+                            metal_stops(
+                                if on { Metal::Chrome } else { Metal::Gunmetal },
+                                if on { 0.95 } else if hot { 0.55 } else { 0.30 },
+                            ),
+                        ),
+                )
                 .child(rail_icon(index, ink, Some(pal.accent), k))
                 .child(
                     text(*label)
@@ -2102,8 +2122,10 @@ fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
         .gap(tok::space::S3)
         .fill(Color::WHITE.alpha(0.022))
         .backdrop_blur(12.0)
-        .child(items)
-        .child(spacer())
+        // 选项组垂直居中：底部有版本号+金属条（约 38 高），上面垫同样高的一块，
+        // 这样"居中"是整个窗口意义上的居中，而不是"去掉页脚后剩下那块"的居中。
+        .child(el().h(38.0))
+        .child(col().w_full().grow(1.0).justify_center().child(items))
         .child(el().h(1.0).w_full().fill(Color::WHITE.alpha(0.07)))
         .child(
             text(format!("v{VERSION}"))
@@ -2763,7 +2785,7 @@ fn main() {
                     ("preflight".into(), "ok".into(), "vendor · jar 3 · 轮子 28 · JDK 1".into()),
                     ("python".into(), "ok".into(), "3.12.10（包内自带）python.exe".into()),
                     ("deps".into(), "ok".into(), "用包里的轮子装好了，全程没联网".into()),
-                    ("core".into(), "skip".into(), "已经是 1.17.0，跳过".into()),
+                    ("core".into(), "skip".into(), "已经是 1.17.1，跳过".into()),
                     ("java".into(), "busy".into(), "找 Java 21…".into()),
                     ("panel".into(), "waiting".into(), "".into()),
                     ("open".into(), "waiting".into(), "".into()),
