@@ -31,7 +31,7 @@ from typing import Any, Callable
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
-from . import modrinth, rcon, tunnel
+from . import crash, modrinth, rcon, tunnel, update as update_mod
 from .config import Settings, docs_mode, load_settings, save_settings
 from .installer import install_modpack, install_vanilla_server, update_instance
 from .java import list_java
@@ -366,6 +366,9 @@ def _detail(inst: Instance) -> dict[str, Any]:
             "updated": inst.meta.updated,
             "launcher": inst.meta.launcher,
             "command": command,
+            # 上次启动失败的原因（没有就是 {}）。顶栏和"控制台"页靠它显示红条，
+            # 不用等用户点进某个页面才发现"上次是崩的"。
+            "last_crash": inst.meta.last_crash or {},
         }
     )
     return data
@@ -466,6 +469,38 @@ def create_app(
             data["disk"] = None
         return data
 
+    # -- 自己要不要升级 ------
+
+    @app.get("/api/update")
+    def api_update() -> dict[str, Any]:
+        """看一眼有没有新版本。带 6 小时缓存，不会每次都打 GitHub。"""
+        return update_mod.check(settings)
+
+    @app.post("/api/update/check")
+    def api_update_check(force: bool = True) -> dict[str, Any]:
+        """重查一次。默认**跳过缓存**——这个接口就是「重新检查」按钮点出来的。
+
+        想读缓存请显式传 `?force=false`。
+        """
+        return update_mod.check(settings, force=force)
+
+    @app.post("/api/update/apply")
+    def api_update_apply() -> dict[str, Any]:
+        """下载 + 解包 + 生成替换脚本。**不替换正在运行的目录。**
+
+        真要换包得等用户关掉 mcauto 后跑 `apply-update.cmd`——Windows 上正在被
+        占用的 exe 换不掉，硬换只会把一个好好的安装搞成两半。
+        """
+        info = update_mod.check(settings, force=True)
+        if info.get("error"):
+            raise HTTPException(status_code=400, detail=info["error"])
+        if not info.get("newer"):
+            raise HTTPException(status_code=400, detail="已经是最新版本了")
+        try:
+            return update_mod.apply(info, update_mod.pack_root_from_vendor())
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"下载失败：{exc}") from exc
+
     # -- 实例 ------------------------------------------------------
     @app.get("/api/instances")
     def api_instances() -> list[dict[str, Any]]:
@@ -481,7 +516,15 @@ def create_app(
         # 上一次运行留下的 RCON 连接已经没用了，先丢掉再启动
         pool.drop(name)
         try:
-            pid = inst.start(accept_eula=False, wait_ready=False, foreground=False, echo=False)
+            pid = inst.start(
+                accept_eula=False, wait_ready=False, foreground=False, echo=False, watch=True
+            )
+        except crash.HeapError as exc:
+            # 堆内存写坏了是配置错误，不是"起不来"，用 400 让人一眼知道改哪里
+            raise HTTPException(
+                status_code=400,
+                detail=f"启动前就拦下了：{exc}　（改成 6G 或 6144 这种写法，见 设置 → 堆内存）",
+            ) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"ok": True, "pid": pid}
@@ -499,7 +542,15 @@ def create_app(
         inst.stop(echo=False)
         pool.drop(name)
         try:
-            pid = inst.start(accept_eula=False, wait_ready=False, foreground=False, echo=False)
+            pid = inst.start(
+                accept_eula=False, wait_ready=False, foreground=False, echo=False, watch=True
+            )
+        except crash.HeapError as exc:
+            # 堆内存写坏了是配置错误，不是"起不来"，用 400 让人一眼知道改哪里
+            raise HTTPException(
+                status_code=400,
+                detail=f"启动前就拦下了：{exc}　（改成 6G 或 6144 这种写法，见 设置 → 堆内存）",
+            ) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"ok": True, "pid": pid}
@@ -775,6 +826,86 @@ def create_app(
         """给"自己有台云服务器"的人：这段丢进 frps.toml 就能当中转端。"""
         return {"text": tunnel.frps_config(port, token), "port": port}
 
+    # -- 内存 --------------------------------------------------------
+
+    @app.get("/api/instances/{name}/memory")
+    def api_memory(name: str):
+        """实时内存：JVM 堆账本 + 元空间 + RSS + 离堆差值 + 建议。"""
+        from . import memory as memory_mod
+
+        inst = _instance_or_404(settings, name)
+        data = memory_mod.live(inst)
+        return {
+            "live": data,
+            "advice": memory_mod.advice(inst, live_data=data),
+            # 气球的可观测状态（VPS 上才有值）：驱动、sysfs 参数、看得到的 inflate/deflate
+            "balloon": memory_mod.balloon_state(),
+        }
+
+    @app.get("/api/memory/virt")
+    def api_memory_virt():
+        """这台机器是不是虚拟机、有没有气球驱动（机器级，不依赖实例）。"""
+        from . import memory as memory_mod
+
+        return memory_mod.virt_info().as_dict()
+
+    @app.post("/api/instances/{name}/memory/gc")
+    def api_memory_gc(name: str):
+        """手动 Full GC 一次。会暂停服务端一小会儿，所以只由按钮触发。"""
+        from . import memory as memory_mod
+
+        inst = _instance_or_404(settings, name)
+        try:
+            return memory_mod.gc(inst)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.put("/api/instances/{name}/memory/mode")
+    def api_memory_mode(name: str, body: dict[str, Any]):
+        """切换 pinned / elastic。改的是启动参数，下次启动生效。"""
+        from . import memory as memory_mod
+
+        inst = _instance_or_404(settings, name)
+        mode = str(body.get("mode") or "").strip().lower()
+        try:
+            changes = memory_mod.apply(inst, mode, log=lambda *_: None)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "mode": mode, "changes": changes, "restart_required": True}
+
+    # -- 启动失败诊断 ------------------------------------------------
+
+    @app.get("/api/instances/{name}/crash")
+    def api_crash(name: str, fresh: int = 1):
+        """上次启动失败的原因。``fresh=1`` 会拿当前日志重新判一次（默认）。
+
+        返回 ``saved`` = 启动那一刻存下的结论，``diagnosis`` = 现在判的结论。
+        两个都可能有：用户修好了一半（比如改了端口），重新判就不再是那个原因。
+        """
+        inst = _instance_or_404(settings, name)
+        if not fresh:
+            return {"saved": inst.meta.last_crash or {}, "diagnosis": None}
+        return inst.crash_check()
+
+    @app.post("/api/instances/{name}/crash/fix")
+    def api_crash_fix(name: str, body: dict | None = None):
+        """按下诊断给的"一键修"：memory / eula / port / java。"""
+        inst = _instance_or_404(settings, name)
+        kind = str((body or {}).get("kind") or "").strip()
+        if not kind:
+            raise HTTPException(status_code=400, detail="要说清修哪一项（kind）")
+        if inst.running and kind in ("memory", "port", "java", "eula"):
+            raise HTTPException(
+                status_code=409,
+                detail="服务器正在跑，改这些要重启才生效。先停止再修，或修完手动重启。",
+            )
+        try:
+            changed, message = inst.apply_fix(kind)
+        except (RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "changed": changed, "message": message,
+                "crash": inst.crash_check()}
+
     # -- 体检 --------------------------------------------------------
 
     @app.get("/api/instances/{name}/diagnose")
@@ -793,13 +924,56 @@ def create_app(
         inst = _instance_or_404(settings, name)
         report = diagnose_mod.run(inst, settings).summary()
         ids = (body or {}).get("ids") or [i["id"] for i in report["items"] if i.get("auto")]
-        if inst.running and any(i in ids for i in ("heap", "jvm", "eula")):
+        if inst.running and any(i in ids for i in ("heap", "jvm", "eula", "memory_elastic")):
             raise HTTPException(
                 status_code=409,
                 detail="这些项要重启服务器才生效。先停止服务器再修，或者修完手动重启。",
             )
         done = diagnose_mod.fix(inst, settings, list(ids))
         return {"ok": True, "done": done, "report": diagnose_mod.run(inst, settings).summary()}
+
+    # -- 跑分 --------------------------------------------------------
+
+    @app.get("/api/instances/{name}/bench")
+    def api_bench_get(name: str):
+        """最近一次跑分 + 历史。跑分很慢（几分钟），所以查询和触发分开。"""
+        from . import bench as bench_mod
+
+        inst = _instance_or_404(settings, name)
+        runs = bench_mod.history(inst)
+        return {
+            "supported": bench_mod._supported(inst),
+            "last": runs[0] if runs else None,
+            "history": runs[:10],
+            "reference": bench_mod.REFERENCE,
+            "entities": bench_mod.ENTITY_COUNT,
+            "current_version": bench_mod.BENCH_VERSION,
+        }
+
+    @app.post("/api/instances/{name}/bench")
+    def api_bench_run(name: str, body: dict | None = None):
+        """跑一次跑分。返回 task_id，前端拿它轮询进度（要几分钟）。"""
+        from . import bench as bench_mod
+
+        inst = _instance_or_404(settings, name)
+        payload = body or {}
+        keep = bool(payload.get("keep"))
+        restart = payload.get("restart")
+        task = tasks.create("bench", f"跑分 {name}")
+        task_id = task["id"]
+
+        def body_run(tid: str) -> None:
+            bench_mod.run(
+                inst,
+                settings,
+                keep=keep,
+                restart_after=(None if restart is None else bool(restart)),
+                log=lambda line: tasks.log(tid, line),
+            )
+
+        threading.Thread(target=_run_task, args=(task_id, body_run),
+                         name=f"mcauto-bench-{name}", daemon=True).start()
+        return {"task_id": task_id}
 
     # -- 模组与工具 -------------------------------------------------
     @app.get("/api/instances/{name}/mods")
@@ -980,6 +1154,14 @@ def create_app(
 
         memory = str(body.get("memory") or "").strip()
         if memory and memory != inst.meta.memory:
+            # 这里一定要规范化：JVM 把裸数字当**字节**，用户写 5120 以为 5G，
+            # 实际是 5 KB，启动时只报一行 "Too small maximum heap"（真实踩过）。
+            from . import crash as crash_mod
+
+            try:
+                memory = crash_mod.normalize_memory(memory)
+            except crash_mod.HeapError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             inst.meta.memory = memory
             changed.append("memory")
 
@@ -1018,7 +1200,8 @@ def create_app(
 
         if changed:
             inst.save()
-        return {"ok": True, "changed": changed}
+        # memory 回给前端：写 5120 会被规范成 5120M，输入框要跟着变，不能装作没发生
+        return {"ok": True, "changed": changed, "memory": inst.meta.memory}
 
     # -- Java ------------------------------------------------------
     @app.get("/api/java")
@@ -1137,6 +1320,12 @@ def create_app(
         memory = str(body.get("memory") or settings.memory)
         port = body.get("port")
         version = body.get("version") or None
+        from . import crash as crash_mod
+
+        try:
+            memory = crash_mod.normalize_memory(memory)
+        except crash_mod.HeapError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         def body_fn(task_id: str) -> None:
             install_modpack(
@@ -1164,6 +1353,12 @@ def create_app(
         memory = str(body.get("memory") or settings.memory)
         port = body.get("port")
         want_recommend = bool(body.get("recommend", True))
+        from . import crash as crash_mod
+
+        try:
+            memory = crash_mod.normalize_memory(memory)
+        except crash_mod.HeapError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         def body_fn(task_id: str) -> None:
             install_vanilla_server(
