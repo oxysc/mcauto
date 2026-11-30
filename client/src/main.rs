@@ -43,10 +43,12 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.21.0";
+const VERSION: &str = "1.22.0";
 
 const SIDEBAR_W: f32 = 236.0;
 const RAIL_W: f32 = 134.0;
+/// 折叠后只剩这么宽的一条（玻璃边）。
+const RAIL_STRIP: f32 = 14.0;
 
 const TOPBAR_H: f32 = 56.0;
 const TABS_H: f32 = 38.0;
@@ -133,6 +135,8 @@ struct Launch {
     failed: bool,
     /// 自动开服只试一次，免得连不上面板时反复重启流程
     tried: bool,
+    /// 开服完成后打开哪个界面：0 窗口（Rune）/ 1 网页（H5）/ 2 终端（TUI）。
+    mode: u8,
 }
 
 /// 和 `mcauto/launcher.py::STAGES` 一一对应，顺序也一样。
@@ -182,6 +186,8 @@ struct State {
     hover_rail: Option<usize>,
     /// 侧边栏是否展开：默认只留一条 10pt 的边，鼠标压上去才整块滑出来
     side_open: bool,
+    /// 右侧刻度栏是否展开（默认折叠，鼠标移上去自动展开）。
+    rail_open: bool,
     /// 覆盖层里选的是"在线"还是"离线"
     launch_online: bool,
     selected: usize,
@@ -1038,11 +1044,10 @@ fn page_settings(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&S
             .child(card("st-inst", t, "实例设置", "", accent, 404.0, inst))
             .child(card("st-props", t, "服务器属性", "只读", accent, 404.0, props)),
         card("st-upd", t, "关于与更新", &format!("v{VERSION}"), accent, 820.0, upd),
-            row()
-                .w_full()
-                .gap(12.0)
-                .child(card_datadir(snap, t, accent))
-                .child(card_uninstall(t, accent)),
+        // 数据目录与卸载各自占一整行：并排放两张大卡片会超出内容宽，
+        // 右半部分被刻度栏挤出去（用户报的"侧栏挡住主页面"就是这么来的）。
+        row().w_full().child(card_datadir(snap, t, accent)),
+        row().w_full().child(card_uninstall(t, accent)),
     ])
 }
 
@@ -1472,11 +1477,19 @@ fn spawn_pollers(state: Arc<Mutex<Shared>>, waker: Waker, initial_selected: Arc<
                 if let Ok((200, body)) = http_get(&path)
                     && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
                 {
-                    let new_logs = v
-                        .get("lines")
-                        .and_then(|l| l.as_array())
-                        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>())
-                        .unwrap_or_default();
+                    // 后端两种回法：老接口给 "lines" 数组，`?tail=N` 只给整段 "text"。
+                    // 两个都认——只认 lines 的版本在面板升级后会把控制台变成永远空白。
+                    let new_logs = match v.get("lines").and_then(|l| l.as_array()) {
+                        Some(arr) => arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect::<Vec<_>>(),
+                        None => v
+                            .get("text")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
+                            .unwrap_or_default(),
+                    };
                     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     trace(&format!("logs: {} 行", new_logs.len()));
                     if guard.logs != new_logs {
@@ -2413,6 +2426,36 @@ fn rail_icon(index: usize, ink: Color, hot: Option<Color>, k: f32) -> El {
 }
 
 fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
+    // 折叠态：只留一条 14pt 的"玻璃边"，鼠标移上去才展开。
+    // 这样任何页面都不会被它挤窄或挡住（之前设置页的卡片就被压到刻度栏下面）。
+    if !s.rail_open {
+        return col()
+            .key("rail-strip")
+            .w(RAIL_STRIP)
+            .h_full()
+            .center_y()
+            .gap(5.0)
+            .fill(Color::WHITE.alpha(0.008))
+            .backdrop_blur(40.0)
+            .on_press(|st: &mut State| st.rail_open = true)
+            .on_hover_change(|st: &mut State, over, _tx| {
+                if over {
+                    st.rail_open = true;
+                }
+            })
+            .child(
+                el()
+                    .w(2.0)
+                    .h(64.0)
+                    .radius(1.0)
+                    .linear_gradient(0.0, metal_stops(Metal::Chrome, 0.55)),
+            )
+            .child(
+                text("\u{2039}")
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(t.text_secondary.alpha(0.55)),
+            );
+    }
     let mut items = col().w_full().gap(2.0);
     for (index, (_, label)) in TABS.iter().enumerate() {
         let on = index == s.tab;
@@ -2507,8 +2550,14 @@ fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
         .h_full()
         .padding(tok::space::S3)
         .gap(tok::space::S3)
-        .fill(Color::WHITE.alpha(0.022))
-        .backdrop_blur(12.0)
+        // 展开态也要"能看见后面的东西"：几乎不着色，只靠更强的磨砂把文字衬出来。
+        .fill(Color::WHITE.alpha(0.010))
+        .backdrop_blur(46.0)
+        .on_hover_change(|st: &mut State, over, _tx| {
+            if !over {
+                st.rail_open = false;
+            }
+        })
         // 选项组垂直居中：底部有版本号+金属条（约 38 高），上面垫同样高的一块，
         // 这样"居中"是整个窗口意义上的居中，而不是"去掉页脚后剩下那块"的居中。
         .child(el().h(38.0))
@@ -2560,6 +2609,51 @@ fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
             _ => ("\u{00b7}", t.text_secondary.alpha(0.35)),
         }
     };
+
+    // 三种打开方式：窗口（本程序）/ 网页（H5）/ 终端（TUI）。
+    // 60% 键盘没有方向键，所以这里全是可点的卡片，不依赖任何快捷键。
+    let modes = [
+        (0u8, "窗口", "原生渲染（Rune）"),
+        (1u8, "网页", "浏览器里开 H5 面板"),
+        (2u8, "终端", "纯文字，没有显卡也能用"),
+    ];
+    let mut mode_row = row().w_full().gap(8.0);
+    for (value, title, desc) in modes {
+        let on = snap.launch.mode == value;
+        mode_row = mode_row.child(
+            col()
+                .key(format!("mode-{value}"))
+                .role("button")
+                .label(title)
+                .grow(1.0)
+                .padding(10.0)
+                .gap(2.0)
+                .radius(10.0)
+                .continuous_corners()
+                .fill(if on {
+                    pal.accent.alpha(0.18)
+                } else {
+                    Color::WHITE.alpha(0.04)
+                })
+                .border(1.0, if on { pal.accent.alpha(0.55) } else { Color::WHITE.alpha(0.09) })
+                .on_press(move |st: &mut State| {
+                    if let Ok(mut g) = st.shared.lock() {
+                        g.launch.mode = value;
+                        g.stamp += 1;
+                    }
+                })
+                .child(
+                    text(title)
+                        .font(TextStyle::new(12.5, if on { 650.0 } else { 550.0 }))
+                        .color(if on { pal.accent } else { t.text }),
+                )
+                .child(
+                    text(desc)
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(t.text_secondary.alpha(0.75)),
+                ),
+        );
+    }
 
     let mut rows = col().w_full().gap(1.0);
     for (id, label) in LAUNCH_STAGES {
@@ -2688,6 +2782,7 @@ fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
                 .truncate(),
         )
         .child(modes)
+        .child(mode_row)
         .child(rows)
         .child(
             el()
@@ -2910,6 +3005,10 @@ fn claim_single_instance(name: &str) -> bool {
 /// 开界面之前先确认"这台机器能不能跑"，不能跑就直接给一句人话。
 #[allow(unsafe_code)]
 fn preflight() -> Result<(), String> {
+    // QA / 只想看界面：MCAUTO_CLIENT_SKIP_PREFLIGHT=1 直接放行。
+    if std::env::var("MCAUTO_CLIENT_SKIP_PREFLIGHT").map(|v| v == "1").unwrap_or(false) {
+        return Ok(());
+    }
     let dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -2933,14 +3032,24 @@ fn preflight() -> Result<(), String> {
         }
     }
 
-    // 2) 得有一个能用的 Python：包内 vendor\py 优先
+    // 2) 得有一个能用的 Python：包内 vendor\py 优先（Linux 上没有 vendor/py，用系统的 python3）
+    #[cfg(windows)]
     let bundled = dir.join("vendor").join("py").join("python.exe");
-    if !bundled.is_file() && std::env::var("MCAUTO_LAUNCH_PY").is_err() {
+    #[cfg(not(windows))]
+    let bundled = dir.join("vendor").join("py").join("bin").join("python3");
+    // Linux 上离线包不自带解释器（发行版自带），除了包内路径还要认系统的。
+    let system_py = std::path::Path::new("/usr/bin/python3").is_file()
+        || std::path::Path::new("/usr/local/bin/python3").is_file()
+        || std::path::Path::new("/usr/bin/python").is_file();
+    let have_py = bundled.is_file() || system_py || std::env::var("MCAUTO_LAUNCH_PY").is_ok();
+    if !have_py {
         return Err(format!(
-            "找不到包内的 Python：{}\n\n\
-             说明这个目录不是完整的离线包。请重新解压 mcauto-offline-*-windows-x64.zip，\n\
-             或者先双击目录里的 Setup-Offline.cmd 把依赖补齐。",
-            bundled.display()
+            "{} 上没找到可用的 Python：包内 {} 不在，系统 python3 也没有。\n\n\
+            说明这个目录不是完整的离线包。请重新解压对应平台的包\n\
+            （Windows 是 mcauto-offline-*-windows-x64.zip，Linux 是 mcauto-offline-*-linux-x64.tar.gz），\n\
+            或者先双击目录里的 Setup-Offline.cmd 把依赖补齐。",
+            std::env::consts::OS,
+            bundled.display(),
         ));
     }
 
@@ -2999,6 +3108,49 @@ fn launch_python() -> std::path::PathBuf {
 }
 
 /// 真正跑一次开服流程。阻塞，所以只在后台线程里调。
+/// 把面板地址交给系统浏览器。失败就算了——地址已经显示在状态行里，手点也能开。
+fn open_browser(url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// 终端模式：单独开一个控制台窗口跑 `mcauto.launcher --tui`。
+/// 60% 键盘没有方向键，TUI 里用 1/2 直接选，不依赖上下键。
+fn spawn_tui(dir: Option<&std::path::Path>) {
+    let py = launch_python();
+    let mut cmd = std::process::Command::new(py);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+        cmd.env("MCAUTO_VENDOR", dir.join("vendor"));
+    }
+    cmd.args([
+        "-m",
+        "mcauto.launcher",
+        "--tui",
+        "--port",
+        "8413",
+        "--no-browser",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    let _ = cmd.spawn();
+}
+
 fn run_launch(shared: Arc<Mutex<Shared>>, waker: Waker, mode: String) {
     use std::process::{Command, Stdio};
 
@@ -3116,6 +3268,12 @@ fn run_launch(shared: Arc<Mutex<Shared>>, waker: Waker, mode: String) {
         // 跑成功了就把覆盖层收起来，直接看控制台
         if code {
             g.launch.open = false;
+            // 选了什么模式，就在开服完成后把人送到那个界面。
+            match g.launch.mode {
+                1 => open_browser(&g.launch.url),
+                2 => spawn_tui(None),
+                _ => {}
+            }
             g.launch.status = if g.launch.url.is_empty() {
                 "面板就绪".into()
             } else {
@@ -3238,15 +3396,20 @@ fn demo_system() -> System {
 fn main() {
     // 顺序很重要：先确认这台机器能跑，再拦重复启动，最后才创建窗口。
     // 反过来做（先开窗口再检查）在这类机器上会留下一个"黑窗口 + 无响应"。
-    if let Err(why) = preflight() {
-        alert("mcauto 起不来", &why);
-        std::process::exit(2);
+    // 无头出图（--snap/--tree/--script）不碰真实环境：它可能就跑在没有 vendor、
+    // 没有 d3d12 的机器上，那是测试工具本身，不是产品启动路径。
+    let headless = std::env::args().any(|a| a == "--snap" || a == "--tree" || a == "--script");
+    if !headless {
+        if let Err(why) = preflight() {
+            alert("mcauto 起不来", &why);
+            std::process::exit(2);
+        }
+        #[cfg(windows)]
+        if !claim_single_instance("Local\\mcauto-client-singleton") {
+            return;
+        }
+        spawn_frame_watchdog();
     }
-    #[cfg(windows)]
-    if !claim_single_instance("Local\\mcauto-client-singleton") {
-        return;
-    }
-    spawn_frame_watchdog();
 
     let shared = Arc::new(Mutex::new(Shared {
         system: System {
@@ -3366,6 +3529,7 @@ fn main() {
                 side_open: std::env::var("MCAUTO_CLIENT_SIDE")
                     .map(|v| v != "closed")
                     .unwrap_or(false),
+                rail_open: std::env::var("MCAUTO_CLIENT_RAIL").map(|v| v == "open").unwrap_or(false),
                 launch_online: std::env::var("MCAUTO_CLIENT_MODE")
                     .map(|v| v == "online")
                     .unwrap_or(false),
