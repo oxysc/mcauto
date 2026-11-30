@@ -10,7 +10,16 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import __version__, installer, java as java_mod, loaders, manager, modrinth, mrpack
+from . import (
+    __version__,
+    installer,
+    java as java_mod,
+    loaders,
+    manager,
+    modrinth,
+    mrpack,
+    update as update_mod,
+)
 from .config import Settings, app_dir, load_settings, save_settings
 
 
@@ -723,6 +732,161 @@ def cmd_doctor(args, settings: Settings) -> int:
     return 1 if worst else 0
 
 
+def cmd_bench(args, settings: Settings) -> int:
+    """跑分：一次性世界里量启动、空载、实体负载、存盘四项。"""
+    import json as _json
+
+    from . import bench
+
+    names = [args.name] if args.name else [i.meta.name for i in manager.list_instances(settings)]
+    if not names:
+        print("还没有服务器，先装一个（mcauto install / mcauto server）。")
+        return 1
+
+    worst = 0
+    for name in names:
+        inst = manager.get_instance(settings, name)
+        if not args.json:
+            print(f"\n=== {name} ===")
+            print(f"  会用一次性世界 mcauto-bench-*，跑完删掉；你的存档不动。")
+            print(f"  负载 {bench.ENTITY_COUNT} 只实体，全程约 1–3 分钟。")
+        report = bench.run(inst, settings, keep=args.keep,
+                           restart_after=(False if args.no_restart else None),
+                           log=(lambda *_: None) if args.json else print)
+        if args.json:
+            print(_json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            for line in bench.summary(report):
+                print(line)
+        if not report.get("ok"):
+            worst = 1
+    return worst
+
+
+def cmd_memory(args, settings: Settings) -> int:
+    """实时内存：堆账本、谁在占、要不要还回去。"""
+    from . import memory
+
+    if args.virt:
+        v = memory.virt_info()
+        print(v.title)
+        if v.note:
+            print(f"  {v.note}")
+        if v.howto:
+            print(f"  → {v.howto}")
+        return 0
+
+    names = [args.name] if args.name else [i.meta.name for i in manager.list_instances(settings)]
+    if not names:
+        print("还没有服务器。")
+        return 1
+
+    for name in names:
+        inst = manager.get_instance(settings, name)
+        data = memory.live(inst)
+
+        if args.json:
+            import json
+
+            print(json.dumps({"name": name, "live": data,
+                              "advice": memory.advice(inst, live_data=data)},
+                             ensure_ascii=False, indent=2))
+            continue
+
+        print(f"\n{name}  ({'运行中' if data['running'] else '已停止'})")
+        if not data["running"]:
+            print("  没在运行，读不到 JVM 的堆账本。")
+            print(f"  配置：-Xmx {data['xmx_mb']} MB · -Xms {data['xms_mb']} MB · 模式 {data['mode']}")
+            continue
+        if not data["available"]:
+            print(f"  {data['note']}")
+            continue
+        print(f"  堆   已用 {data['heap_used_mb']:.0f} MB / 提交 {data['heap_committed_mb']:.0f} MB"
+              f" / 上限 {data['xmx_mb']} MB （占上限 {data['used_pct_of_max']:.1f}%）")
+        print(f"  元空间 {data['metaspace_mb']:.0f} MB · 离堆 {data['off_heap_mb']:.0f} MB"
+              f" · 进程 RSS {data['rss_mb']:.0f} MB")
+        print(f"  模式 {data['mode']}（-Xms {data['xms_mb']} MB）"
+              f"{'  ← 堆被钉死，内存不会还' if data['mode'] == 'pinned' else '  ← 空闲时会还给系统'}")
+        for item in memory.advice(inst, live_data=data):
+            if item["level"] == "ok":
+                continue
+            print(f"  [{item['level']}] {item['title']}")
+            if item["fix"]:
+                print(f"        → {item['fix']}")
+
+        if args.gc:
+            got = memory.gc(inst)
+            print(f"  已 GC：{got['before_mb']:.0f} → {got['after_mb']:.0f} MB，"
+                  f"省下 {got['freed_mb']:.0f} MB")
+            print(f"       {got['note']}")
+
+        if args.mode:
+            changes = memory.apply(inst, args.mode)
+            for line in changes:
+                print(f"  已改：{line}")
+    return 0
+
+
+def cmd_vendor(args, settings: Settings) -> int:
+    """离线包状态：装没装、带了什么、能不能直接用。
+
+    VPS 上跑一下就知道 `install` 会不会去下 190 MB 的 JDK——这也是
+    离线包装完之后唯一的验收动作。
+    """
+    from . import java as java_mod
+    from . import vendor
+
+    base = vendor.root()
+    print(vendor.describe())
+    if base is None:
+        print()
+        print("  没有离线包。要带的话：在快机器上跑 `python _build_offline_pack.py`，")
+        print("  把生成的 mcauto-offline-*.tar.gz 传上来解压，再 sh install-offline.sh。")
+        return 1 if args.require else 0
+
+    print(f"  根目录 {base}")
+    data = vendor.manifest(base)
+    if data.get("built"):
+        print(f"  打包于 {data['built']}  ·  平台 {data.get('platform', '?')}"
+              f"  ·  MC {', '.join(map(str, data.get('minecraft') or [])) or '?'}")
+
+    # JDK：装了就该被 find_java 认到，否则等于没带
+    jdks = vendor.jdk_dirs()
+    if jdks:
+        print(f"\n  JDK（{len(jdks)} 个可执行文件）")
+        for path in jdks[:6]:
+            home = path.parent.parent
+            size = sum(f.stat().st_size for f in home.rglob("*") if f.is_file())
+            print(f"    {path}  ·  {size / 1048576:.0f} MB")
+        for need in (17, 21, 25):
+            exe, major = java_mod.find_java(settings, need, exact=True)
+            if exe is not None:
+                print(f"    Java {need}: 已就绪 {exe}")
+    else:
+        print("\n  没有带 JDK —— 首次装包会去 Adoptium 下载（VPS 上很慢）")
+
+    jars = list((base / "jars").glob("*")) if (base / "jars").is_dir() else []
+    if jars:
+        print(f"\n  jar（{len(jars)} 个）")
+        by_kind: dict[str, list[dict]] = {}
+        for item in data.get("files") or []:
+            if item.get("kind") in ("paper", "vanilla", "fabric", "purpur", "forge", "neoforge"):
+                by_kind.setdefault(item["kind"], []).append(item)
+        for kind, items in sorted(by_kind.items()):
+            names = ", ".join(i.get("name", "?") for i in items[:6])
+            print(f"    {kind:<8} {len(items)} 个  {names}")
+    else:
+        print("\n  没有带服务器 jar —— 装 Paper/原版/Fabric 时会现下")
+
+    meta = list((base / "meta").glob("*.json")) if (base / "meta").is_dir() else []
+    print(f"\n  meta 缓存 {len(meta)} 个 JSON（断网时用来兜底解析版本清单）")
+    if args.json:
+        import json
+
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_autostart(args, settings: Settings) -> int:
     from . import winservice
 
@@ -947,10 +1111,84 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--fix", action="store_true", help="把可以自动修的项目直接修掉")
     dr.add_argument("--json", action="store_true", help="输出 JSON（给脚本用）")
 
+    me = sub.add_parser("memory", help="实时内存：JVM 堆账本、谁在占、要不要把内存还回系统")
+    me.add_argument("name", nargs="?", help="只看这一台；不给就看全部")
+    me.add_argument("--gc", action="store_true",
+                    help="顺手做一次 Full GC（会暂停服务端一小会儿，别当日常保养）")
+    me.add_argument("--mode", choices=["pinned", "elastic"],
+                    help="改堆模式：pinned=钉死（TPS 稳、内存不还）· elastic=还内存")
+    me.add_argument("--virt", action="store_true",
+                    help="只问这台机器是不是虚拟机、有没有气球驱动")
+    me.add_argument("--json", action="store_true", help="输出 JSON（给脚本用）")
+
+    bm = sub.add_parser("bench", help="跑分：在一次性世界里量启动/tick/存盘，给分数和历史对比")
+    bm.add_argument("name", nargs="?", help="只跑这一台；不给就跑全部")
+    bm.add_argument("--keep", action="store_true", help="保留跑分用的世界（默认跑完就删）")
+    bm.add_argument("--no-restart", action="store_true", help="跑完不要把服务器重新开起来")
+    bm.add_argument("--json", action="store_true", help="输出 JSON（给脚本用）")
+
+    upg = sub.add_parser("upgrade", help="检查并升级 mcauto 自己（数据源是 GitHub Releases）")
+    upg.add_argument("--check", action="store_true", help="只查有没有新版本，不下载")
+    upg.add_argument("--force", action="store_true", help="忽略 6 小时缓存，强制查一次")
+    upg.add_argument("--yes", action="store_true", help="不问了，直接下")
+    upg.add_argument("--json", action="store_true", help="输出 JSON（给脚本用）")
+
+    vd = sub.add_parser("vendor", help="离线包状态：带没带 JDK/jar，装的时候还要不要下东西")
+    vd.add_argument("--require", action="store_true", help="没有离线包时返回非 0（给安装脚本用）")
+    vd.add_argument("--json", action="store_true", help="额外打印清单 JSON")
+
     return p
 
 
+# ---------------------------------------------------------------- 升级自己
+
+
+def cmd_upgrade(args: Any, settings: Settings) -> int:
+    """查一眼 GitHub Releases，有新版本就下到 `.mcauto-update/` 并给出替换步骤。
+
+    注意跟 `mcauto update` 的区别：那个是"把整合包升到新版本"，这个是"升 mcauto
+    自己"。名字刻意分开，免得脚本里混用。
+    """
+    info = update_mod.check(settings, force=bool(getattr(args, "force", False)))
+    if getattr(args, "json", False):
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print(update_mod.describe(info))
+        if info.get("url") and info.get("newer"):
+            print(f"  发布页：{info['url']}")
+        if info.get("error"):
+            return 1
+        if info.get("newer") and info.get("notes"):
+            print("")
+            print("更新说明（节选）：")
+            for line in str(info["notes"]).splitlines()[:24]:
+                print("  " + line)
+    if getattr(args, "check", False) or not info.get("newer"):
+        return 0
+
+    pack_root = update_mod.pack_root_from_vendor()
+    if not getattr(args, "yes", False):
+        try:
+            answer = input(f"\n下到 {pack_root} 并生成替换脚本？[y/N] ").strip().lower()
+        except EOFError:
+            return 1
+        if answer not in ("y", "yes"):
+            print("取消了。")
+            return 1
+
+    try:
+        result = update_mod.apply(info, pack_root, progress=lambda done, total: None)
+    except Exception as exc:  # noqa: BLE001
+        print(f"下载/解包失败：{exc}")
+        return 1
+    print("")
+    print(f"已经准备好在 {result['staged']}")
+    print(f"下一步：{result['next']}")
+    return 0
+
+
 HANDLERS = {
+    "upgrade": cmd_upgrade,
     "search": cmd_search,
     "crawl": cmd_crawl,
     "info": cmd_info,
@@ -975,6 +1213,9 @@ HANDLERS = {
     "policy": cmd_policy,
     "host": cmd_host,
     "doctor": cmd_doctor,
+    "memory": cmd_memory,
+    "bench": cmd_bench,
+    "vendor": cmd_vendor,
 }
 
 
