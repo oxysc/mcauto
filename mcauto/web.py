@@ -31,7 +31,9 @@ from typing import Any, Callable
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
-from . import crash, modrinth, rcon, tunnel, update as update_mod
+from . import crash, geekbench as gb_mod, host as host_mod, modrinth, rcon, tunnel
+from . import uninstall as uninstall_mod
+from . import update as update_mod
 from .config import Settings, docs_mode, load_settings, save_settings
 from .installer import install_modpack, install_vanilla_server, update_instance
 from .java import list_java
@@ -470,6 +472,62 @@ def create_app(
         return data
 
     # -- 自己要不要升级 ------
+
+    @app.post("/api/stop-all")
+    def api_stop_all(body: dict | None = None) -> dict[str, Any]:
+        """停止一切：挂起守护进程（不再自启/重启），停掉所有实例，清残留 java。
+
+        ``{"force": true}`` 时对不听话的实例补一刀（TerminateProcess / taskkill）。
+        """
+        force = bool((body or {}).get("force"))
+        return host_mod.stop_all(settings, force=force)
+
+    @app.post("/api/resume")
+    def api_resume() -> dict[str, Any]:
+        """恢复守护进程（撤销"全部停止"）。"""
+        host_mod.set_paused(settings, False)
+        return {"ok": True, "paused": False}
+
+    @app.get("/api/uninstall/plan")
+    def api_uninstall_plan(purge_data: bool = False) -> dict[str, Any]:
+        """卸载计划：要删哪些目录、多大。"""
+        return uninstall_mod.plan(settings, purge_data=purge_data)
+
+    @app.post("/api/uninstall")
+    def api_uninstall(body: dict | None = None) -> dict[str, Any]:
+        """生成并起一个分离的卸载脚本；调用方随后应退出。
+
+        不在这里直接删：Windows 上正在被占用的目录删不掉，脚本要等本进程没了才能动手。
+        """
+        purge = bool((body or {}).get("purge_data"))
+        script = uninstall_mod.launch(settings, purge_data=purge)
+        return {"ok": True, "script": str(script), "purge_data": purge}
+
+    @app.get("/api/geekbench")
+    def api_geekbench() -> dict[str, Any]:
+        """LeGeekbench 可用性 + 历史成绩 + 是否在跑。"""
+        return gb_mod.describe(settings)
+
+    @app.post("/api/geekbench/run")
+    def api_geekbench_run(version: str = "6", wait: bool = False) -> dict[str, Any]:
+        """跑一轮 Geekbench。默认异步（一次要好几分钟），`wait=true` 就等着。"""
+        if not wait:
+            def worker() -> None:
+                try:
+                    gb_mod.run(settings, version)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[geekbench] 失败：{exc!r}")
+
+            threading.Thread(target=worker, name="mcauto-geekbench", daemon=True).start()
+            return {"ok": True, "started": version, "async": True}
+        return {"ok": True, "result": gb_mod.run(settings, version)}
+
+    @app.get("/api/instances/{name}/startup-audit")
+    def api_startup_audit(name: str, tail: int = 400) -> dict[str, Any]:
+        """扫最近一次启动的日志，把所有能认出来的毛病连同解决办法列出来。"""
+        inst = _instance_or_404(settings, name)
+        text = inst.tail(tail)
+        return {"items": crash.audit("\n".join(text)), "lines": len(text)}
 
     @app.get("/api/update")
     def api_update() -> dict[str, Any]:
