@@ -75,6 +75,9 @@ _VIRT_HINTS = {
     "hyper-v": "Hyper-V",
     "virtual machine": "Hyper-V / 通用虚拟机",
     "bochs": "Bochs",
+    "microsoft-standard": "Hyper-V / WSL2",
+    "wsl": "WSL2（Hyper-V）",
+    "hv_balloon": "Hyper-V",
     "parallels": "Parallels",
     "openstack": "OpenStack",
     "amazon ec2": "AWS EC2",
@@ -136,8 +139,10 @@ def _machine_text() -> str:
         except Exception:  # noqa: BLE001 - 拿不到线索就当没有
             pass
     else:
+        # /proc/version 是 WSL2 上唯一稳定的线索：它的 DMI 文件整个不存在，
+        # 但内核串里有 "microsoft-standard-WSL2"。
         for path in ("/sys/class/dmi/id/sys_vendor", "/sys/class/dmi/id/product_name",
-                     "/sys/class/dmi/id/board_vendor"):
+                     "/sys/class/dmi/id/board_vendor", "/proc/version"):
             try:
                 parts.append(Path(path).read_text(encoding="utf-8", errors="replace").strip())
             except OSError:
@@ -237,6 +242,10 @@ def virt_info() -> VirtInfo:
             hyper = name
             break
     balloon, bname = _find_balloon()
+    if balloon and not hyper:
+        # 能吹气球的只可能是虚拟机。WSL2 / 某些云镜像拿不到 DMI，但 /proc/meminfo 有
+        # Balloon 行、/sys/module 里有 hv_balloon —— 这种情况别再报"裸机"。
+        hyper = "Hyper-V（按气球驱动推断）"
     info = VirtInfo(balloon=balloon, balloon_name=bname)
     if hyper:
         info.is_vm = True
