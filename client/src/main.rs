@@ -38,7 +38,7 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.17.1";
+const VERSION: &str = "1.18.0";
 
 const SIDEBAR_W: f32 = 236.0;
 const RAIL_W: f32 = 134.0;
@@ -95,6 +95,10 @@ struct Shared {
     stamp: u64,
     /// 待执行的按钮动作，由界面写入、后台线程取走
     pending: Option<(String, Action)>,
+    /// 通用命令队列：（路径, JSON 请求体, 说明）。"全部停止 / 恢复 / 卸载 / 跑分"都走这里。
+    command: Option<(String, String, String)>,
+    /// 点过"全部停止"之后为 true —— 顶部按钮换成"恢复"
+    stopped_all: bool,
     /// 动作结果（成功/失败一句话）
     notice: Option<String>,
     /// 一键开服的实时状态（合并进同一个 exe 之后，客户端自己拉起 Python 流程）
@@ -208,6 +212,9 @@ fn tab_fetches(tab: usize) -> &'static [(&'static str, &'static str)] {
             ("host", "/api/host"),
             ("backups", "/api/instances/{name}/backups"),
             ("policy", "/api/instances/{name}/policy"),
+            ("diagnose", "/api/instances/{name}/diagnose?public=false"),
+            ("audit", "/api/instances/{name}/startup-audit?tail=400"),
+            ("gb", "/api/geekbench"),
         ],
         6 => &[
             ("detail", "/api/instances/{name}"),
@@ -647,7 +654,151 @@ fn page_plugins(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
         .child(card("plg-recommend", t, "推荐", "", accent, 404.0, right))])
 }
 
+/// 一条体检/审计条目的行首标记与颜色。
+fn level_mark(level: &str) -> &'static str {
+    match level {
+        "error" => "✗",
+        "warn" => "!",
+        _ => "·",
+    }
+}
+
+/// 体检卡：分数 + 错误/警告 + 前几条问题与它们的修法。
+fn card_diagnose(snap: &Shared, t: &tok::Theme, accent: Color, name: &str) -> El {
+    let mut rows = vec![];
+    match page_of(snap, "diagnose") {
+        Some(d) => {
+            rows.push(kv(t, "评分", format!("{} 分", n_of(d, "score"))));
+            rows.push(kv(
+                t,
+                "错误 / 警告 / 提示",
+                format!("{} / {} / {}", n_of(d, "errors"), n_of(d, "warns"), n_of(d, "infos")),
+            ));
+            let items = arr_of(d, "items");
+            if items.is_empty() {
+                rows.push(note(t, "没发现问题。"));
+            }
+            for it in items.iter().take(4) {
+                rows.push(item(
+                    t,
+                    format!("dg-{}", s_of(it, "id")),
+                    format!("{} {}", level_mark(&s_of(it, "level")), s_of(it, "title")),
+                    s_of(it, "detail"),
+                    None,
+                ));
+                let fix = s_of(it, "fix");
+                if !fix.is_empty() {
+                    rows.push(note(t, &format!("→ {fix}")));
+                }
+            }
+            let path = format!("/api/instances/{name}/diagnose/fix");
+            rows.push(
+                row().gap(8.0).child(
+                    chip("一键修能修的", true, t, accent)
+                        .on_press(move |st: &mut State| st.queue_cmd(&path, r#"{"ids":[]}"#, "体检修复")),
+                ),
+            );
+        }
+        None => rows.push(empty(t, "还没拿到体检结果。")),
+    }
+    card("tl-diag", t, "体检", "启动 / 连通 / 性能 / 内容", accent, 392.0, rows)
+}
+
+/// 启动审计卡：把最近一次启动日志里所有能对上号的问题逐条列出来。
+fn card_audit(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
+    let mut rows = vec![];
+    match page_of(snap, "audit") {
+        Some(a) => {
+            rows.push(kv(t, "扫过的日志行", n_of(a, "lines").to_string()));
+            let items = arr_of(a, "items");
+            if items.is_empty() {
+                rows.push(note(t, "启动过程中没发现能对上号的问题。"));
+            }
+            for it in items.iter().take(4) {
+                rows.push(item(
+                    t,
+                    format!("au-{}", s_of(it, "id")),
+                    format!("{} {}", level_mark(&s_of(it, "level")), s_of(it, "title")),
+                    s_of(it, "sample"),
+                    None,
+                ));
+                for f in arr_of(it, "fixes").iter().take(2) {
+                    rows.push(note(t, &format!("→ {}", f.as_str().unwrap_or(""))));
+                }
+            }
+        }
+        None => rows.push(empty(t, "还没有审计结果。")),
+    }
+    card("tl-audit", t, "启动过程有没有报错", "只读 · 最近一次启动", accent, 392.0, rows)
+}
+
+/// 跑分卡：Geekbench（Linux 走官方脚本）+ 历史成绩。
+fn card_geekbench(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
+    let mut rows = vec![];
+    match page_of(snap, "gb") {
+        Some(g) => {
+            let ok = walk(g, "ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !ok {
+                rows.push(note(t, &s_of(g, "why")));
+            }
+            if let Some(r) = walk(g, "running") {
+                if walk(r, "running").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    rows.push(kv(
+                        t,
+                        "正在跑",
+                        format!("GB{} · {} 秒", s_of(r, "version"), n_of(r, "elapsed")),
+                    ));
+                }
+            }
+            let hist = arr_of(g, "history");
+            if hist.is_empty() && ok {
+                rows.push(empty(t, "还没跑过分。"));
+            }
+            for h in hist.iter().take(3) {
+                rows.push(item(
+                    t,
+                    format!("gb-{}", s_of(h, "at")),
+                    format!("GB{} 单核 {} / 多核 {}", s_of(h, "version"), n_of(h, "single"), n_of(h, "multi")),
+                    s_of(h, "at"),
+                    None,
+                ));
+            }
+        }
+        None => rows.push(empty(t, "读不到 Geekbench 状态。")),
+    }
+    let mut buttons = row().gap(8.0);
+    for (ver, label) in [("6", "跑 GB6"), ("5", "跑 GB5"), ("7", "跑 GB7")] {
+        let path = format!("/api/geekbench/run?version={ver}");
+        buttons = buttons.child(chip(label, ver == "6", t, accent).on_press(move |st: &mut State| {
+            st.queue_cmd(&path, "", label)
+        }));
+    }
+    rows.push(buttons);
+    card("tl-gb", t, "跑分（LeGeekbench）", "Linux 走官方脚本；Windows 用自带跑分", accent, 796.0, rows)
+}
+
+/// 卸载卡：写脚本挂后台，本程序先退，脚本再删。
+fn card_uninstall(t: &tok::Theme, accent: Color) -> El {
+    let rows = vec![
+        kv(t, "会删掉", "程序目录（exe / py / vendor）".to_string()),
+        kv(t, "默认保留", "服务器存档、备份、日志".to_string()),
+        note(t, "点了会写一个卸载脚本挂到系统里，本程序随即退出；脚本等进程真的没了才动手删。"),
+        row()
+            .gap(8.0)
+            .child(
+                chip("卸载程序", false, t, accent)
+                    .on_press(|st: &mut State| st.queue_cmd("/api/uninstall", r#"{"purge_data":false}"#, "卸载程序")),
+            )
+            .child(
+                chip("连数据一起删", false, t, accent)
+                    .on_press(|st: &mut State| st.queue_cmd("/api/uninstall", r#"{"purge_data":true}"#, "连数据一起删")),
+            ),
+    ];
+    card("set-un", t, "卸载", "想彻底不玩了再用", accent, 800.0, rows)
+}
+
 fn page_tools(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&Server>) -> El {
+    let name = server.map(|s| s.name.clone()).unwrap_or_default();
     let Some(_srv) = server else { return need_server(t) };
     let Some(tools) = page_of(snap, "tools") else {
         return page_root(vec![card("tl-loading", t, "工具", "", accent, 560.0, vec![empty(t, "正在统计磁盘/端口…")])]);
@@ -696,6 +847,13 @@ fn page_tools(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&Serv
             .child(card("tl-disk", t, "磁盘都去哪了", &hb(n_of(tools, "disk.total")), accent, 404.0, disk))
             .child(card("tl-ports", t, "端口 / 日志", "", accent, 404.0, ports)),
         card("tl-mem", t, "内存怎么用的", "", accent, 820.0, mem),
+    
+        row()
+            .w_full()
+            .gap(12.0)
+            .child(card_diagnose(snap, t, accent, &name))
+            .child(card_audit(snap, t, accent)),
+        card_geekbench(snap, t, accent),
     ])
 }
 
@@ -785,6 +943,7 @@ fn page_settings(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&S
             .child(card("st-inst", t, "实例设置", "", accent, 404.0, inst))
             .child(card("st-props", t, "服务器属性", "只读", accent, 404.0, props)),
         card("st-upd", t, "关于与更新", &format!("v{VERSION}"), accent, 820.0, upd),
+            card_uninstall(t, accent),
     ])
 }
 
@@ -999,6 +1158,20 @@ fn demo_pages() -> HashMap<String, Value> {
             {"name": "world_the_end", "bytes": 819200.0, "files": 6}
         ]}),
     );
+    m.insert("diagnose".into(), json!({"name": "cobblemon-fabric", "score": 93, "errors": 0, "warns": 1, "infos": 1, "ok": false,
+        "items": [
+            {"id": "public-ipv4", "level": "warn", "title": "查不到公网 IPv4：外面的人认连不进来",
+             "detail": "这台机器在 NAT 后面（或者网络把探测请求吞了）。", "fix": "有云服务器就挂安全组放行；家里开服就用「公网」页的 playit.gg 之类穿透。"},
+            {"id": "lan", "level": "info", "title": "内网地址 192.168.1.10:25565（文档模式：跳过自连探测）", "detail": "", "fix": ""}
+        ]}));
+    m.insert("audit".into(), json!({"lines": 412, "items": [
+        {"id": "heap_init_over_max", "level": "error", "title": "堆内存上限小于初始堆，JVM 起不来",
+         "sample": "Error occurred during initialization of VM / Initial heap size set to a larger value than the maximum heap size",
+         "fixes": ["把堆内存改成合理的值（见 设置 → 实例设置）", "如果 jvm 参数里手写过 -Xmx，命令里已经按堆内存统一处理"]}
+    ]}));
+    m.insert("gb".into(), json!({"ok": false, "why": "LeGeekbench 是 Linux 脚本（bash + wget + tar），Windows 上没有可用 CLI；这一台请用「跑分」页的自带跑分（一次性世界 2400 实体看 MSPT）。",
+        "versions": {}, "running": {"running": false, "version": "", "tail": []},
+        "history": [{"version": "6", "single": 2140, "multi": 8750, "url": "https://browser.geekbench.com/v6/cpu/1471", "at": "2026-11-30 22:10"}]}));
     m
 }
 
@@ -1013,6 +1186,8 @@ impl State {
             error: guard.error.clone(),
             stamp: guard.stamp,
             pending: guard.pending.clone(),
+            command: guard.command.clone(),
+            stopped_all: guard.stopped_all,
             notice: guard.notice.clone(),
             pages: guard.pages.clone(),
         }
@@ -1043,6 +1218,19 @@ fn http_get(path: &str) -> Result<(u16, String), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8413\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    parse_response(&raw)
+}
+
+fn http_post_json(path: &str, body: &str) -> Result<(u16, String), String> {
+    let mut stream = TcpStream::connect("127.0.0.1:8413").map_err(|e| format!("连不上面板：{e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8413\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
@@ -1215,6 +1403,48 @@ fn spawn_pollers(state: Arc<Mutex<Shared>>, waker: Waker, initial_selected: Arc<
             thread::sleep(Duration::from_millis(120));
         });
     }
+}
+
+fn spawn_commands(state: Arc<Mutex<Shared>>, waker: Waker) {
+    let _ = thread::Builder::new().name("mcauto-cmd".into()).spawn(move || loop {
+        let job = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.command.take()
+        };
+        if let Some((path, body, label)) = job {
+            let message = match http_post_json(&path, &body) {
+                Ok((code, text)) if code == 200 || code == 202 => {
+                    // 面板回的是 JSON；能抠出 detail/提示就带出来，抠不到就说成功
+                    let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+                    let human = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(str::to_string))
+                        .unwrap_or_default();
+                    if human.is_empty() {
+                        format!("{label}：已执行")
+                    } else {
+                        format!("{label}：{human}")
+                    }
+                }
+                Ok((code, text)) => {
+                    let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+                    let detail = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(str::to_string))
+                        .unwrap_or_else(|| format!("HTTP {code}"));
+                    format!("{label}失败：{detail}")
+                }
+                Err(err) => format!("{label}失败：{err}"),
+            };
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.notice = Some(message);
+            guard.stopped_all = path.contains("stop-all") || (guard.stopped_all && !path.contains("resume"));
+            guard.stamp += 1;
+            drop(guard);
+            waker();
+        }
+        thread::sleep(Duration::from_millis(120));
+    });
 }
 
 fn parse_servers(v: &serde_json::Value) -> Vec<Server> {
@@ -1680,6 +1910,15 @@ fn topbar(server: Option<&Server>, snap: &Shared, t: &tok::Theme, accent: Color)
     let has = server.is_some();
 
     let mut right = row().gap(tok::radius::MD).center_y();
+    // 全局动作：跟"有没有选中服务器"无关，所以先挂上
+    right = right.child(if snap.stopped_all {
+        chip("恢复托管", false, t, accent)
+            .on_press(|st: &mut State| st.queue_cmd("/api/resume", "{}", "恢复托管"))
+    } else {
+        chip("全部停止", false, t, accent).on_press(|st: &mut State| {
+            st.queue_cmd("/api/stop-all", r#"{"force":true}"#, "全部停止")
+        })
+    });
     if has {
         right = right.child(
             chip(if running { "停止" } else { "启动" }, !running, t, accent).on_press(move |st: &mut State| {
@@ -2447,6 +2686,20 @@ impl State {
         guard.stamp += 1;
     }
 
+    /// 往命令队列里塞一条：路径 + JSON 体 + 给人看的说明。
+    /// 顺手把 `stopped_all` 乐观地改掉——按钮点下去就该立刻变样，别等 HTTP 回来。
+    fn queue_cmd(&mut self, path: &str, body: &str, label: &str) {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.command = Some((path.to_string(), body.to_string(), label.to_string()));
+        if path.contains("stop-all") {
+            guard.stopped_all = true;
+        } else if path.contains("resume") {
+            guard.stopped_all = false;
+        }
+        guard.notice = Some(format!("{label}…"));
+        guard.stamp += 1;
+    }
+
     fn selected_shared(&self) -> Arc<Mutex<usize>> {
         Arc::clone(&self.cursor)
     }
@@ -2730,6 +2983,7 @@ fn main() {
                 return;
             }
             spawn_pollers(Arc::clone(&s.shared), waker.clone(), Arc::clone(&s.cursor));
+            spawn_commands(Arc::clone(&s.shared), waker.clone());
             // 合并版的另一半：把开服流程也挂在这个进程里
             spawn_launch_watch(Arc::clone(&s.shared), waker.clone());
             spawn_page_poller(Arc::clone(&s.shared), waker, Arc::clone(&s.focus));
@@ -2785,7 +3039,7 @@ fn main() {
                     ("preflight".into(), "ok".into(), "vendor · jar 3 · 轮子 28 · JDK 1".into()),
                     ("python".into(), "ok".into(), "3.12.10（包内自带）python.exe".into()),
                     ("deps".into(), "ok".into(), "用包里的轮子装好了，全程没联网".into()),
-                    ("core".into(), "skip".into(), "已经是 1.17.1，跳过".into()),
+                    ("core".into(), "skip".into(), "已经是 1.18.0，跳过".into()),
                     ("java".into(), "busy".into(), "找 Java 21…".into()),
                     ("panel".into(), "waiting".into(), "".into()),
                     ("open".into(), "waiting".into(), "".into()),
