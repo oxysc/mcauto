@@ -22,6 +22,8 @@ from . import (
     mrpack,
     uninstall as uninstall_mod,
     update as update_mod,
+    config,
+    memory as memory_mod,
 )
 from .config import Settings, app_dir, load_settings, save_settings
 
@@ -1148,6 +1150,16 @@ def build_parser() -> argparse.ArgumentParser:
     un.add_argument("--yes", action="store_true", help="不再确认")
     un.add_argument("--dry-run", action="store_true", help="只打印计划，不动手")
 
+    data_p = sub.add_parser("datadir", help="看/改数据目录位置（可迁移到别的盘）")
+    data_p.add_argument("path", nargs="?", default=None, help="新目录；不填就显示当前")
+    data_p.add_argument("--move", action="store_true", help="顺手把 servers/cache/jdk 搬过去")
+    data_p.set_defaults(func=cmd_datadir)
+
+    bal = sub.add_parser("balloon", help="气球驱动：能否真回收内存、怎么调")
+    bal.add_argument("--instance", default=None, help="只看某一台（默认全部）")
+    bal.add_argument("--apply", action="store_true", help="把实例切成弹性堆（气球的前提）")
+    bal.set_defaults(func=cmd_balloon)
+
     gb = sub.add_parser("geekbench", help="跑 Geekbench（LeGeekbench，仅 Linux）；不带参数看历史")
     gb.add_argument("version_pos", nargs="?", default="", help="5 / 6 / 7")
     gb.add_argument("--version", dest="version", default="", help="5 / 6 / 7")
@@ -1245,6 +1257,55 @@ def cmd_uninstall(args: Any, settings: Settings) -> int:
     )
 
 
+def cmd_datadir(args, settings: Settings) -> int:
+    """看/改数据目录（servers、jdk、cache、备份都在它下面）。"""
+    if not getattr(args, "path", None):
+        print(f"数据目录：{settings.data_dir}")
+        print(f"便签文件：{config.pointer_path()}（改到别处时会出现）")
+        print()
+        print("改到别的盘：mcauto datadir D:\\mcauto          # 只改指针，不搬数据")
+        print("            mcauto datadir D:\\mcauto --move   # 顺手把 servers/cache/jdk 搬过去")
+        return 0
+    result = config.set_data_dir(args.path, move=args.move, log=print)
+    if result.get("same"):
+        print(f"已经是这个目录了：{result['data_dir']}")
+        return 0
+    print(f"数据目录：{result.get('from', '')} → {result['data_dir']}")
+    if result.get("moved"):
+        print(f"搬过去：{', '.join(result['moved'])}")
+    elif not args.move:
+        print("只改了指针，旧目录里的东西没动（要搬就加 --move）。")
+    print("重启 mcauto / 面板后生效。")
+    return 0
+
+
+def cmd_balloon(args, settings: Settings) -> int:
+    """气球驱动：看清楚它现在能不能真回收内存，以及要怎么调。"""
+    plan = memory_mod.balloon_plan(settings, instance=getattr(args, "instance", None))
+    virt = plan.get("virt") or {}
+    balloon = virt.get("balloon") or {}
+    print(f"虚拟化：{virt.get('vm') or '裸机'}　气球驱动：{balloon.get('driver') or '未检测到'}")
+    if plan.get("why"):
+        print(plan["why"])
+    steps = plan.get("steps") or []
+    for idx, step in enumerate(steps, 1):
+        print()
+        print(f"{idx}. [{step['side']}] {step['title']}")
+        print(f"   {step['detail']}")
+        if step.get("cmd"):
+            print(f"   $ {step['cmd']}")
+    if steps and args.apply:
+        print()
+        print("把客户机侧那一步做掉（切成弹性堆）…")
+        done = memory_mod.apply_balloon(settings, None, log=print)
+        print(f"新切弹性：{done['elastic'] or '（都已经是弹性）'}　本来弹性：{done['already']}")
+        print("重启对应服务器后生效。")
+    elif steps:
+        print()
+        print("加 --apply 会把切弹性堆那一步直接做掉。")
+    return 0
+
+
 def cmd_geekbench(args: Any, settings: Settings) -> int:
     """看历史，或者跑一轮 Geekbench。"""
     version = (getattr(args, "version", "") or getattr(args, "version_pos", "") or "").strip()
@@ -1275,6 +1336,8 @@ def cmd_geekbench(args: Any, settings: Settings) -> int:
 
 
 HANDLERS = {
+    "datadir": cmd_datadir,
+    "balloon": cmd_balloon,
     "stop-all": cmd_stop_all,
     "stopall": cmd_stop_all,
     "resume": cmd_resume,
