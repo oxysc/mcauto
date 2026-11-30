@@ -590,3 +590,71 @@ def advice(inst: Any, *, live_data: dict[str, Any] | None = None) -> list[dict[s
             "fix": "要真的把内存还回系统，只能让 JVM 还 —— 也就是上面的弹性堆模式。",
         })
     return out
+
+
+# ----- 气球驱动：把"能用"变成"怎么调" -----
+
+_BALLOON_HOST_HINT = {
+    "virtio_balloon": ("KVM / Proxmox / 云厂商", "virsh dommemstat <域> 能看到 actual 与 available；气球能不能真收页取决于宿主是否启用 free page reporting"),
+    "hv_balloon": ("Hyper-V / Windows Server 虚拟化", "Set-VMMemory -DynamicMemoryEnabled $true，Startup/Maximum 都要设；客户机里 -Xmx 死钉时气球收不到东西"),
+    "vmw_balloon": ("VMware ESXi", "预留（Reservation）不要设成 100%，否则气球没余量可回收"),
+    "vboxguest": ("VirtualBox", "客户机里装 Guest Additions，宿主侧内存标为动态"),
+}
+
+
+def balloon_plan(settings: Settings, *, instance: str | None = None) -> dict:
+    """给一台机器上"气球到底怎么调"一张具体清单（宿主侧一条命令、客户机侧一个 JVM 参数）。"""
+    info = virt_info()
+    plan: list[dict] = []
+    if not info.is_vm:
+        return {
+            "virt": info.as_dict(),
+            "steps": [],
+            "why": "这台不是虚拟机，气球驱动在这里没有意义（它只在虚拟化下由宿主控制）。",
+        }
+    if not info.balloon:
+        plan.append({
+            "side": "客户机",
+            "title": "先把气球驱动装上",
+            "detail": "内核里有 virtio_balloon / hv_balloon / vmw_balloon 才能谈回收。",
+            "cmd": "modprobe virtio_balloon   # 多数云镜像已内置；装好后 /sys/module 里能看到",
+        })
+        return {"virt": info.as_dict(), "steps": plan, "why": "没检测到气球驱动，先装再调。"}
+    host, hint = _BALLOON_HOST_HINT.get(
+        info.balloon_name, ("虚拟机宿主", "按你的虚拟化平台看内存回收统计")
+    )
+    plan.append({"side": "宿主", "title": f"{host}：开启动态内存", "detail": hint, "cmd": ""})
+    plan.append({
+        "side": "客户机",
+        "title": "JVM 别把堆钉死（关键一步）",
+        "detail": "气球只回收客户机里没人用的页。堆用 -Xms==-Xmx 钉满时，空闲页都在 JVM 手里，气球收不到。",
+        "cmd": "mcauto memory --elastic <服务器名>",
+    })
+    plan.append({
+        "side": "客户机",
+        "title": "留出可回收余量",
+        "detail": "堆上限压到物理内存的 60%~70%，剩下留给内核页缓存和气球；否则一收就把 JVM 逼到 GC 抖动。",
+        "cmd": "mcauto memory",
+    })
+    return {"virt": info.as_dict(), "steps": plan, "why": ""}
+
+
+
+
+def apply_balloon(settings: Settings, names: list[str] | None = None, *, log=print) -> dict:
+    """把气球方案里"客户机侧"那一步真的做掉：把指定（或全部）实例切成弹性堆。"""
+    from . import manager
+
+    done: list[str] = []
+    skipped: list[str] = []
+    for inst in manager.list_instances(settings):
+        if names and inst.meta.name not in names:
+            continue
+        if inst.meta.memory_mode == "elastic":
+            skipped.append(inst.meta.name)
+            continue
+        inst.meta.memory_mode = "elastic"
+        inst.save()
+        done.append(inst.meta.name)
+        log(f"  {inst.meta.name} → 弹性堆")
+    return {"ok": True, "elastic": done, "already": skipped}
