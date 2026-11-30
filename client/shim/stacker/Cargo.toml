@@ -1,0 +1,10 @@
+[package]
+name = "stacker"
+version = "0.1.25"
+edition = "2021"
+description = "Local shim: no-op replacement for the crates.io stacker (which needs a C compiler)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
