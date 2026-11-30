@@ -2,7 +2,186 @@
 
 按「你能感觉到什么」写，不是按 commit 写。
 
-## v1.11.0 — 气球驱动：在 VPS 上它是正经功能
+## v1.14.0 — 自己会查验新版本，界面开始换成 Rune
+
+### 自动更新（`mcauto upgrade`）
+
+- 数据源就是本仓库的 GitHub Releases：`GET /api/update` 读缓存、`POST /api/update/check`
+  强制重查、`POST /api/update/apply` 下载解包并生成替换脚本。命令行是
+  `mcauto upgrade --check / --force / --yes`。
+- **默认只看不装**。服务器管理工具半夜把自己换了，是最难排查的一类事故，所以
+  `check()` 只读、只写一个 6 小时的缓存；真正下载要人点。
+- 缓存 6 小时是有原因的：GitHub 未认证请求每小时只有 60 次。
+- 替换动作交给生成出来的 `apply-update.cmd` / `apply-update.sh`：它先等旧进程退出再换。
+  Windows 上正在被占用的 exe 换不掉，硬换只会把一个好好的安装搞成两半；旧文件会留成
+  `mcauto.exe.bak`。
+- 解包用 `tarfile.extractall(filter="data")`——升级包是从网上下的，这一层不能关。
+- 仓库里还没发布过比当前版本号更新的 Release 时，它会老实说「已经是最新」或
+  「仓库里还没有发布过版本」，而不是编一个。
+
+### 界面：用 Rune 重写（进行中）
+
+- 启动器与面板客户端改用 [Rune](https://github.com/anomalyco/rune) 原生 GPU 渲染重写。
+  第一屏已完成：侧栏服务器列表、顶栏、10 个页签、控制台日志（按级别着色）、底部状态栏，
+  数据来自本地面板的 HTTP 接口（2 秒轮询，实测三台服务器 / 347 行日志）。
+- 其余 9 个页签还在搬。
+
+## v1.13.0 — 开服流程有人教，起不来有人查
+
+这一版把"填错了怎么办"和"起不来为什么"两件事补上了。两件事以前都需要你去
+论坛翻帖子，现在面板自己会说话。
+
+### 新建服务器：先问你想怎么建，再一格一格教
+
+点「新建服务器」不再直接扔一张表单，而是三步：
+
+1. **你要怎么建**——装整合包（推荐）/ 纯净服务端（Paper·Purpur·原版）/ 先看看有什么包。
+2. **填参数**——每个输入框都标了单位，配一句人话解释，还有常用值一点就填：
+   - 堆内存：`2G` `4G` `6G` `8G` 一键填；写 `5120` 会被按 MB 理解并存成 `5120M`，
+     输入框会跟着变、下面还会说一句"按 MB 理解"，不会静悄悄改掉；
+   - 端口：默认挑一个没被占的，提示"同一台机器两个服不能共用"；
+   - 名字：只允许字母数字和 `._-`，跟已有的重名会红；
+   - MC 版本：写 `1.21.1` 还是 `1.21.11` 是两个东西，格式不对直接拦住。
+3. **确认**——六行摘要给你最后看一眼，确认了才真去下载。
+
+而且每一格都是**边填边校验**：不合格的原因直接写在输入框下面，下一步按钮是灰的。
+"填错单位"这件事从"开服失败再看日志"变成了"填的时候就知道"。
+
+### 发现：按类型推荐，不再是"自己搜去"
+
+发现页多了五行横向卡片——优化向 / 冒险 RPG / 生物宝可梦 / 科技自动化 / 空岛生存，
+每行按下载量排十个，只列标了"服务端能装"的整合包。想搜还是能搜。
+
+### 起不来的时候，它会告诉你为什么
+
+点启动之后如果 Java 进程退了，面板会自动读这次的日志、认出原因、给你一份
+"为什么 + 怎么办"，并且存进实例配置里（`last_crash`）——你不用守着屏幕，
+过几个小时回来打开控制台，那张红卡片还在。
+
+认得出的原因（都有对应的处理办法，能自动修的还给一个「一键修」按钮）：
+堆内存写小了、`-Xms` 和 `-Xmx` 打架、JVM 参数写错、EULA 没同意、端口被占、
+Java 版本不对、内存不足、模组不兼容、jar 名字不对、存档损坏、磁盘满、
+被系统 OOM killer 杀掉。
+
+守护进程拉起失败时也会记录同样的诊断，并且**守住"一小时最多重启 N 次"**。
+
+### 顺手修的三个真 bug
+
+- **`-Xms` 打架**：切过弹性堆之后 `jvm_flags` 里会带一条 `-Xms`，而面板又会拼
+  一条，堆内存一调小就变成"初始堆比最大堆还大"，报错完全看不出是配置问题。
+  现在堆内存只由「设置 → 堆内存」决定，其它地方写的 `-Xms/-Xmx` 一律剥掉。
+- **重启风暴**：崩溃重启从来不计数，"1 小时最多 3 次"这条限制形同不存在——
+  一个坏掉的服会被无限拉起（实测 2 分钟拉起 9 次）。现在计数、到上限就停，
+  并且把原因记下来。
+- **快速崩溃看不见**：进程比一次巡检（3 秒）还短命时，守护进程根本没看到它
+  "活过"，于是既不记日志也不重启。现在用残留的 `mcauto.pid` 兜住这种情况。
+
+- **临时目录改到包内** `.mc-tmp`：VPS 的 `/tmp` 常常很小（有的挂成 tmpfs 一半内存），
+  Windows 上 `%TEMP%` 也可能不可写 —— 那种情况下 pip 只会报
+  `No usable temporary directory found`，跟真正原因差得很远。启动器现在给子进程
+  指定包内临时目录，装依赖不再看系统临时目录的脸色。
+
+## v1.12.0 — 一键开服：双击一个 exe，八个阶段都有回执
+
+以前开服要开命令行、记两条命令、盯着一屏 pip 输出。现在：
+
+- **Windows**：离线包里多了一个 `mcauto.exe`（约 230 KB，Rust + Win32 自绘界面，零运行时依赖）。
+  双击它 → 选「离线（用包里的东西）」或「在线（走镜像下最新）」→ 八行阶段条逐条点亮 →
+  面板起好后自动开浏览器。
+- **Linux**：同一套启动逻辑做成终端界面 `sh mcauto-launch.sh`。VPS 上没有桌面，
+  硬塞 GTK/Qt 不现实，所以用上下键选来源、回车开跑，进度就地刷新。
+- **八个阶段**：检查离线包 → 准备 Python → 安装依赖 → 安装 mcauto → 准备 Java →
+  启动面板 → 打开面板 → 释放内存。每行右侧写具体回执（`jar 3 · 轮子 28 · JDK 1`、
+  `3.12.10（包内自带）`、`http://127.0.0.1:8413/ 已就绪`），失败时写原因并把错误码翻成人话。
+- **释放内存**：跑完把启动器自己的工作集还给系统（Windows `EmptyWorkingSet`，
+  Linux `malloc_trim`），不占着不放。
+- **可无人值守**：`MCAUTO_LAUNCH_MODE=offline|online`、`MCAUTO_LAUNCH_PORT`、
+  `MCAUTO_LAUNCH_EXIT_AFTER=1`、`MCAUTO_LAUNCH_NOBROWSER=1`。
+
+踩到的三个坑（都写进代码注释了）：`GRADIENT_RECT` 其实是两个 `USHORT`；
+`GetStockObject(6)` 是 `WHITE_PEN` 而不是空画笔（结果是每张卡片都被套一圈白边）；
+`Rectangle()` 会排除右、下边界，1px 宽的竖条填充为 0，画渐变得用 `FillRect`。
+
+打包前测出来的两个真问题（都是"第一次见"才会暴露的那种）：
+
+- **`core` 步装错目录**：`preflight` 返回的是 `vendor/`，但 `pip install <路径>`
+  要的是带 `pyproject.toml` 的包根。Windows 上一直没暴露，因为 `Setup-Offline.cmd`
+  早就把 mcauto 装好了、这一步走的是"已经是 1.12.0，跳过"；Linux 或没预装的机器上
+  会直接报 `Directory '.../vendor' is not installable`。现在统一用 `_pack_root()` 定位包根。
+- **没有 setuptools 的发行版装不上**：`--no-build-isolation` 在某些最小化
+  `python3` 上会报 `Cannot import 'setuptools.build_meta'`。兜底那一档改成
+  **隔离构建 + `--find-links vendor/wheels`**，用包里那个 setuptools 轮子，仍然不联网。
+- 顺带：`_build_offline_pack.py` 之前只加了 `LAUNCH_SH` 常量和文案、忘了真正写文件，
+  结果包里没有 `mcauto.exe` 也没有 `mcauto-launch.sh`——现在两者都随包发出，并有断言盯着。
+
+## v1.11.0 — 离线包 + 气球驱动：VPS 上这两件事都得有
+
+### 下载：慢在源上，不是在服务器上
+
+同一份 190 MB 的 Temurin JDK，实测：
+
+| 源 | 速度 |
+|---|---|
+| `api.adoptium.net`（官方，302 到 GitHub） | **0.07 MB/s** → 四十多分钟 |
+| `mirrors.tuna.tsinghua.edu.cn` | **33 MB/s** → 6 秒 |
+| `mirrors.nju.edu.cn` | 同量级 |
+
+所以 JDK 的下载路径改成**镜像优先、官方兜底**：先试 CERNET 联合镜像站
+（`mirrors.cernet.edu.cn`，教育网会自动挑最近的成员站；Adoptium 目前还没进联邦，
+放最前面是为了它进了就自动生效），再试清华、南大、华为，最后才回官方 API。
+也可以自己指定：`MCAUTO_JDK_MIRROR='https://.../{major}/jdk/{arch}/{os}/'`。
+
+面板依赖同样不再挤 PyPI：`pip` 走 CERNET 的 PyPI 镜像（实测一次拉齐 14 个轮子 12 秒）。
+
+### 离线包：能带的东西全带上
+
+`_build_offline_pack.py` 打一个包，里面是**已经解压好的 JDK + 服务端 jar + Python 轮子**：
+
+```bash
+python _build_offline_pack.py --platform linux-x64 --java 21 --mc 1.21.1
+# dist/mcauto-offline-1.11.0-linux-x64.tar.gz    ·  306.6 MB
+python _build_offline_pack.py --platform windows-x64 --java 21 --mc 1.21.1
+# dist/mcauto-offline-1.11.0-windows-x64.zip     ·  316.7 MB（含包内 CPython）
+```
+
+VPS 上只要两条命令，安装过程**一个字节都不下**：
+
+```bash
+tar xf mcauto-offline-1.11.0-linux-x64.tar.gz
+cd mcauto-offline-1.11.0-linux-x64 && sh install-offline.sh
+```
+
+- **Windows 包自带解释器**：`vendor/py/` 里是 CPython 3.12.10 embeddable（31 MB），
+  `. _pth` 里手动打开了 `import site`、补了 `Lib/site-packages`，再用包里那堆轮子把
+  `pip`/`setuptools`/`wheel` 解进去——所以干净的 Windows Server 上**不用先装 Python**，
+  装完还会生成一个 `mcauto.cmd`，固定调用包内那个解释器；
+- 轮子覆盖 cp3.10–3.13（linux x86_64 / win amd64 各一套，共 28 个，含 pip+setuptools+wheel），`pip install --no-index --find-links vendor/wheels` 一个包都不联网就装完；
+  本机 Python 版本对不上时才退到 CERNET 镜像。
+- 服务端 jar 按 **URL 的 sha1** 命名（落地文件名固定是 `paper.jar`/`server.jar`，
+  不同 MC 版本必然撞名），`vendor/MANIFEST.json` 把 URL 映射回去。
+- meta 缓存让"离线状态下解析版本"也能走通（`http.get_json` 失败时用缓存并提示）。
+
+### 顺手修的两个"一直错的"
+
+- **`pip install .` 装出来叫 `mcauto-1.8.0`**：`pyproject.toml` 里的 `version` 从 1.8.0 起就没再动过，
+  只有 `mcauto/__init__.py` 在跟着发版涨。改成 `dynamic = ["version"]` +
+  `[tool.setuptools.dynamic] version = { attr = "mcauto.__version__" }`，版本号回到一处真相；
+  顺带把 `Homepage` 里没替换掉的 `woduofen-cloud/mcauto` 占位符换成真仓库地址。
+- **Windows 的 `install-offline.ps1` 根本跑不起来**：文件是 UTF-8 **无 BOM**、LF 换行，
+  Windows PowerShell 5.1 会按 ANSI(936) 读它 → 中文碎成乱码、把引号吃掉，报的却是
+  `Unexpected token '}'`（和真实原因完全不相干的错误）。现在 `.ps1` 一律
+  UTF-8 **with BOM + CRLF**，并在临时目录里真跑了一遍：`exit 0`、`Successfully installed mcauto-1.11.0`。
+- **双击 `mcauto.cmd` 没反应**：包里那个入口只有四行，不带参数时 `python -m mcauto.cli`
+  会以退出码 2 结束，窗口瞬间关掉 —— 用户看到的就是"点了没反应"，而这其实是**正常工作**
+  （没有子命令当然没法执行）。现在 Windows 包给三个入口，全部带 `pause`、不会闪退：
+
+  | 文件 | 行为 |
+  |---|---|
+  | `Setup-Offline.cmd` | 调 `install-offline.ps1` 装一遍（带 `-ExecutionPolicy Bypass`），结束停在退出码上 |
+  | `start-panel.cmd` | 起面板并两秒后自动开浏览器；关窗即停 |
+  | `mcauto.cmd` | 不带参数 = `--version` + 完整帮助 + 常用示例 + `pause`；带参数 = 当 CLI；非 0 退出码会显示并把「No module named」这类安装问题翻译成人话 |
+
+  三个文件都由打包脚本直接写进包（不靠 ps1 生成），所以即使安装那步失败，用户点开也能看到原因。
 
 ### 先认错
 
