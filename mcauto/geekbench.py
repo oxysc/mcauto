@@ -9,8 +9,10 @@
 2. 用 `bash` 跑它，实时把输出喂给面板/客户端（跑一轮 GB6 要好几分钟）；
 3. 从输出里抠出单核/多核分数和浏览器结果链接，存进历史（`geekbench.json`）。
 
-为什么只在 Linux 上启用：Geekbench 官方 Windows 版是 GUI 程序，没有合法的无人值守 CLI 路径；
-Windows 上 mcauto 有自己的"一次性世界"跑分（2400 实体、看 MSPT），那个才反映"这个服能带多少人"。
+两条腿走路：Linux 走 `itbulu/LeGeekbench`（下官方包、跑、上传、打印分数）；
+Windows 直接跑 Geekbench 官方 Windows 包里带的 `geekbenchN.exe --cpu`（官方包自带 CLI），
+只在用户点跑分时按需下载，不重分发二进制。Windows 上另有 mcauto 自己的一次性世界
+跑分（2400 实体、看 MSPT），那个反映的是这个服能带多少人。
 """
 
 from __future__ import annotations
@@ -68,24 +70,23 @@ def bash() -> str | None:
     return None
 
 
-def available(settings: Settings) -> dict[str, Any]:
-    """能不能跑：只在 Linux 上算可用，缺 bash 或缺写权限就说清楚。"""
-    if os.name == "nt":
-        return {
-            "ok": False,
-            "why": "LeGeekbench 是 Linux 脚本（Geekbench 官方 Windows 版只有 GUI）。"
-                   "Windows 上请用 mcauto 自带的跑分：一次性世界 + 2400 实体，看 MSPT。",
-            "versions": VERSIONS,
-        }
-    shell = bash()
-    if not shell:
-        return {"ok": False, "why": "没找到 bash —— LeGeekbench 是个 bash 脚本", "versions": VERSIONS}
-    try:
-        work_dir(settings)
-    except OSError as exc:
-        return {"ok": False, "why": f"缓存目录写不进去：{exc}", "versions": VERSIONS}
-    return {"ok": True, "shell": shell, "script": str(script_path(settings)), "versions": VERSIONS}
+def available(settings: Settings) -> dict:
+    """这台机器能不能跑 Geekbench：Windows 走官方 CLI，Linux 走 LeGeekbench。"""
+    import platform
 
+    if platform.system() == "Windows":
+        rows = {}
+        for major, (_, label) in GB_WIN_VERSIONS.items():
+            exe, why = _win_exe(settings, major)
+            rows[major] = {"label": label, "about": "Geekbench 官方 Windows 包自带的命令行", "ready": exe is not None, "why": why}
+        return {"ok": True, "engine": "geekbench-cli", "shell": "geekbench.exe", "versions": rows,
+                "why": "" if any(r["ready"] for r in rows.values()) else "还没下载官方包，点一次跑分就会自动下（约 200 MB）"}
+
+    shell = bash()
+    why = ""
+    if not shell:
+        why = "没装 bash：LeGeekbench 是 bash 脚本，Linux 上先装 bash/wget/tar"
+    return {"ok": bool(shell), "engine": "legeekbench", "shell": shell or "", "versions": VERSIONS, "why": why}
 
 def script_path(settings: Settings) -> Path:
     return work_dir(settings) / SCRIPT_NAME
@@ -127,15 +128,25 @@ def _push_history(settings: Settings, entry: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def status() -> dict[str, Any]:
-    with _lock:
-        return {
-            "running": bool(_running["version"]),
-            "version": _running["version"],
-            "elapsed": round(time.time() - _running["started"], 1) if _running["version"] else 0.0,
-            "tail": list(_running["lines"])[-40:],
-        }
+def status(settings: Settings) -> dict:
+    import platform
 
+    if platform.system() == "Windows":
+        rows = {}
+        for major, (_, label) in GB_WIN_VERSIONS.items():
+            exe, why = _win_exe(settings, major)
+            rows[major] = {"label": label, "ready": exe is not None, "why": why}
+        return {"platform": "windows", "versions": rows, "engine": "geekbench-cli"}
+
+    shell = bash()
+    rows = {}
+    for major, meta in VERSIONS.items():
+        rows[major] = {
+            "label": meta["label"],
+            "ready": bool(shell),
+            "why": "" if shell else "no bash for legeekbench",
+        }
+    return {"platform": "linux" if shell else "unknown", "versions": rows, "engine": "legeekbench"}
 
 def run(
     settings: Settings,
@@ -144,6 +155,11 @@ def run(
     log: Callable[[str], None] = print,
 ) -> dict[str, Any]:
     """跑一轮 Geekbench，返回解析出来的分数。阻塞，可能要几分钟。"""
+
+    import platform
+
+    if platform.system() == "Windows":
+        return run_windows(settings, version, log=log)
     if version not in VERSIONS:
         raise ValueError(f"不认识的版本：{version}（可选 {', '.join(VERSIONS)}）")
     info = available(settings)
@@ -236,5 +252,110 @@ def _host_line() -> str:
 def describe(settings: Settings) -> dict[str, Any]:
     info = available(settings)
     info["history"] = history(settings)
-    info["running"] = status()
+    info["running"] = status(settings)
     return info
+
+
+# ----- Windows：直接接 Geekbench 官方 CLI -----
+#
+# 上游 LeGeekbench 是 bash 脚本，Windows 上没有可用 CLI，但 Geekbench 官方给自己
+# 的 Windows 包就带命令行（geekbench6.exe --cpu）。所以 Windows 这条路不走第三方，
+# 直接下官方包、跑 CLI、解析它的输出。许可证上这是"自己机器上跑自己的副本"，
+# 我们不重分发它的二进制——只在用户点"跑分"时按需下载。
+
+GB_WIN_BASE = "https://cdn.geekbench.com"
+GB_WIN_VERSIONS = {
+    "6": ("6.7.1", "Geekbench 6.7.1"),
+    "5": ("5.5.1", "Geekbench 5.5.1"),
+}
+
+
+def _win_exe(settings: Settings, major: str, *, download: bool = False) -> tuple[Path | None, str]:
+    """返回 (geekbenchN.exe 路径, 说明)。没有就返回 (None, 原因)。"""
+    import platform
+
+    if platform.system() != "Windows":
+        return None, "不是 Windows"
+    ver, label = GB_WIN_VERSIONS.get(major, ("", ""))
+    if not ver:
+        return None, f"Windows 上只接了 GB5 和 GB6（GB7 只有 Linux 那条路）"
+    root = work_dir(settings) / f"win{major}"
+    exe = root / f"geekbench{major}.exe"
+    if exe.is_file():
+        return exe, label
+    if not download:
+        # 只查状态时绝不联网：界面上"能不能跑"不该卡住十几秒去下一个 200MB 的包。
+        return None, "还没下载（点跑分时再下）"
+    url = f"{GB_WIN_BASE}/Geekbench-{ver}-Windows.zip"
+    archive = root / "gb.zip"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        http.download(url, archive, timeout=180, progress=None, label=f"下载 {label}")
+        import zipfile
+
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(root, filter="data")
+        archive.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"下不动官方包（{exc}）"
+    for hit in root.rglob(f"geekbench{major}.exe"):
+        return hit, label
+    return None, "包下下来了但里面没有 geekbench 可执行文件"
+
+
+def win_available(settings: Settings, major: str = "6") -> dict:
+    exe, why = _win_exe(settings, major)
+    return {"ok": exe is not None, "exe": str(exe or ""), "why": why}
+
+
+def run_windows(settings: Settings, major: str = "6", *, log=print) -> dict:
+    """在 Windows 上跑官方 CLI，解析 Single/Multi-Core Score。"""
+    exe, why = _win_exe(settings, major, download=True)
+    if exe is None:
+        return {"ok": False, "why": why}
+    log(f"跑 {exe.name}（几分钟，别关窗口）…")
+    proc = subprocess.Popen(
+        [str(exe), "--cpu"],
+        cwd=str(exe.parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    single = multi = None
+    url = ""
+    tail: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        line = line.rstrip()
+        tail.append(line)
+        if len(tail) > 400:
+            tail = tail[-400:]
+        if single is None and (_SINGLE.search(line)):
+            single = int(_SINGLE.search(line).group(1))
+        if multi is None and (_MULTI.search(line)):
+            multi = int(_MULTI.search(line).group(1))
+        if not url and _BROWSER.search(line):
+            url = _BROWSER.search(line).group(0)
+        log(line)
+    proc.wait()
+    entry = {
+        "version": major,
+        "engine": "geekbench-cli",
+        "single": single,
+        "multi": multi,
+        "url": url,
+        "at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    _push_history(settings, entry)
+    return {"ok": single is not None, "entry": entry, "tail": tail[-30:]}
+
+
+def status_windows(settings: Settings) -> dict:
+    """给界面用：Windows 上能跑哪些版本、能不能马上跑。"""
+    rows = {}
+    for major, (_, label) in GB_WIN_VERSIONS.items():
+        exe, why = _win_exe(settings, major)
+        rows[major] = {"label": label, "ready": exe is not None, "why": why}
+    return {"platform": "windows", "versions": rows}
