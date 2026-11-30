@@ -373,6 +373,49 @@ def analyse(
     return None
 
 
+def audit(text: str) -> list[dict[str, Any]]:
+    """逐条扫日志里**所有**能认出来的毛病（不是只报第一个、也不要求进程退出）。
+
+    为什么要这个：服务器起来了但满屏 WARN 是常态（端口被占过一次、某个 mod 缺依赖、
+    watch 报 `Can't keep up`），只看"有没有崩"会把这些全漏掉。体检页拿它列清单。
+    """
+    out: list[dict[str, Any]] = []
+    if not text:
+        return out
+    seen: set[str] = set()
+    for sig in SIGNATURES:
+        pattern = sig.get("re")
+        if not pattern:
+            continue
+        for m in pattern.finditer(text):
+            sid = sig["id"]
+            if sid in seen:  # 同一类只报一次，但带上第一次出现的那行
+                break
+            seen.add(sid)
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            line_end = text.find("\n", m.end())
+            sample = text[line_start: line_end if line_end > 0 else len(text)].strip()
+            out.append(
+                {
+                    "id": sid,
+                    "title": sig.get("title", sid),
+                    "why": sig.get("why", ""),
+                    "fixes": list(sig.get("fixes", [])),
+                    "auto": sig.get("auto"),
+                    "level": "error" if sig.get("auto") == "memory" or sid in _FATAL_IDS else "warn",
+                    "sample": sample[:300],
+                }
+            )
+            break
+    order = {"error": 0, "warn": 1}
+    out.sort(key=lambda d: order.get(d["level"], 2))
+    return out
+
+
+_FATAL_IDS = {"heap_too_small", "heap_init_over_max", "eula", "jar_missing",
+              "java_version", "world_corrupt", "port_in_use"}
+
+
 def render(diag: dict[str, Any] | None, *, tail: list[str] | None = None) -> str:
     """把诊断结果排成给人看的几行（CLI 和日志文件共用）。"""
     if not diag:
