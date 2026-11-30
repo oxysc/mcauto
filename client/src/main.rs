@@ -15,12 +15,17 @@
 //! 2. 无头渲染里 `Waker` 不会被调用，轮询线程必须能安静地失败（服务没开也是这样），
 //!    否则一次 `--snap` 会把 stderr 刷满。
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
+
+/// 第一帧画出来了没有。图形栈在这台机器上起不来时（典型场景：远程桌面、
+/// 显卡驱动缺失、Server Core），窗口会停在"黑屏 + 无响应"，既不给日志也不给退路。
+/// 这个旗标配合看门狗，把那种情况变成一句人话。
+static RENDERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,7 +43,7 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.20.1";
+const VERSION: &str = "1.21.0";
 
 const SIDEBAR_W: f32 = 236.0;
 const RAIL_W: f32 = 134.0;
@@ -2526,6 +2531,7 @@ fn rail(s: &State, t: &tok::Theme, pal: &Pal) -> El {
 
 /// 入口视图：平时是主界面；开服覆盖层要显示时，压在它上面。
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    RENDERED.store(true, std::sync::atomic::Ordering::Relaxed);
     let base = main_view(s, cx);
     let snap = s.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !snap.launch.open {
@@ -2851,6 +2857,132 @@ impl State {
 // ---------------------------------------------------------------- 入口
 
 /// 找到包里的 Python：优先 vendor 自带的，其次 PATH 上的。
+// ---------------------------------------------------------------- 进程级：先说人话再开界面
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(attr: usize, owner: i32, name: *const u16) -> isize;
+    fn GetLastError() -> u32;
+    fn LoadLibraryW(path: *const u16) -> isize;
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 弹一个系统对话框。图形界面自己起不来的时候，这是唯一还能跟人说话的东西。
+#[allow(unsafe_code)]
+fn alert(title: &str, body: &str) {
+    #[cfg(windows)]
+    unsafe {
+        MessageBoxW(0, wide(body).as_ptr(), wide(title).as_ptr(), 0x0000_0010);
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{title}: {body}");
+    }
+}
+
+/// 单实例：双击第二次不要再开一个窗口，直接退出。
+/// 用命名互斥量而不是锁文件——进程被杀掉时内核会自动释放，不会留下"删不掉的锁"。
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn claim_single_instance(name: &str) -> bool {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    unsafe {
+        let handle = CreateMutexW(0, 0, wide(name).as_ptr());
+        if handle == 0 {
+            return true; // 拿不到互斥量就别拦着用户
+        }
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+/// 开界面之前先确认"这台机器能不能跑"，不能跑就直接给一句人话。
+#[allow(unsafe_code)]
+fn preflight() -> Result<(), String> {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .ok_or_else(|| "找不到自己所在的目录（exe 是被直接执行的吗？）".to_string())?;
+
+    // 1) 目录得能写：后面要建 .mc-tmp、vendor、日志都在这儿
+    let probe = dir.join(".mc-write-test");
+    match std::fs::write(&probe, b"ok") {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(_) => {
+            return Err(format!(
+                "程序目录不能写：{}\n\n\
+                 常见原因：\n\
+                 · 解压到了 C:\\Program Files 这种要管理员权限的地方 → 换到 D:\\ 或用户目录；\n\
+                 · 目录设了只读 / 被安全软件锁住；\n\
+                 · 直接从压缩包里双击运行（没有真正解压）。",
+                dir.display()
+            ));
+        }
+    }
+
+    // 2) 得有一个能用的 Python：包内 vendor\py 优先
+    let bundled = dir.join("vendor").join("py").join("python.exe");
+    if !bundled.is_file() && std::env::var("MCAUTO_LAUNCH_PY").is_err() {
+        return Err(format!(
+            "找不到包内的 Python：{}\n\n\
+             说明这个目录不是完整的离线包。请重新解压 mcauto-offline-*-windows-x64.zip，\n\
+             或者先双击目录里的 Setup-Offline.cmd 把依赖补齐。",
+            bundled.display()
+        ));
+    }
+
+    // 3) 图形栈：远程桌面 / 精简系统上 d3d12 可能根本没有
+    #[cfg(windows)]
+    unsafe {
+        if LoadLibraryW(wide("d3d12.dll").as_ptr()) == 0 {
+            return Err(
+                "这台机器上找不到 d3d12.dll，开不了图形界面。\n\n\
+                 典型场景：Windows Server 没装「桌面体验」、或者远程桌面会话没有显卡加速。\n\
+                 先用命令行版本：双击目录里的 mcauto.cmd，或执行 mcauto web --port 8413。"
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// 界面 25 秒还没画出第一帧，就认定图形栈卡住了：给一句人话然后退出，
+/// 而不是让用户对着一个"无响应"的黑窗口。
+fn spawn_frame_watchdog() {
+    std::thread::spawn(|| {
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if RENDERED.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+        }
+        alert(
+            "mcauto 界面起不来",
+            "窗口创建了，但 25 秒内一帧都没画出来。\n\n\
+             常见原因：\n\
+             · 远程桌面会话里没有显卡加速（换成本机登录再试，或改用命令行）；\n\
+             · Windows Server 缺「桌面体验」/ 没有装显卡驱动；\n\
+             · 安全软件拦了图形初始化。\n\n\
+             命令行照样能用：双击 mcauto.cmd，或执行 mcauto web --port 8413。",
+        );
+        std::process::exit(3);
+    });
+}
+
 fn launch_python() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("MCAUTO_LAUNCH_PY") {
         return std::path::PathBuf::from(p);
@@ -2923,6 +3055,15 @@ fn run_launch(shared: Arc<Mutex<Shared>>, waker: Waker, mode: String) {
         cmd.env("TMP", &tmp).env("TEMP", &tmp).env("TMPDIR", &tmp);
     }
     cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+
+    // 不加 CREATE_NO_WINDOW 的话，Windows 会为这个子进程开一个黑色控制台窗口——
+    // 那正是"自动打开两个窗口"里多余的那个。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -3095,6 +3236,18 @@ fn demo_system() -> System {
 }
 
 fn main() {
+    // 顺序很重要：先确认这台机器能跑，再拦重复启动，最后才创建窗口。
+    // 反过来做（先开窗口再检查）在这类机器上会留下一个"黑窗口 + 无响应"。
+    if let Err(why) = preflight() {
+        alert("mcauto 起不来", &why);
+        std::process::exit(2);
+    }
+    #[cfg(windows)]
+    if !claim_single_instance("Local\\mcauto-client-singleton") {
+        return;
+    }
+    spawn_frame_watchdog();
+
     let shared = Arc::new(Mutex::new(Shared {
         system: System {
             cpu_count: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(0),
@@ -3182,7 +3335,7 @@ fn main() {
                     ("preflight".into(), "ok".into(), "vendor · jar 3 · 轮子 28 · JDK 1".into()),
                     ("python".into(), "ok".into(), "3.12.10（包内自带）python.exe".into()),
                     ("deps".into(), "ok".into(), "用包里的轮子装好了，全程没联网".into()),
-                    ("core".into(), "skip".into(), "已经是 1.20.1，跳过".into()),
+                    ("core".into(), "skip".into(), "已经是 1.21.0，跳过".into()),
                     ("java".into(), "busy".into(), "找 Java 21…".into()),
                     ("panel".into(), "waiting".into(), "".into()),
                     ("open".into(), "waiting".into(), "".into()),
