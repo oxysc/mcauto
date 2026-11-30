@@ -266,7 +266,7 @@ def _stage_core(emit: Emit, mode: str, root: Path | None, py: Path) -> bool:
 
 
 def _stage_java(emit: Emit, mode: str, settings: Settings) -> bool:
-    from . import java
+    from . import gpu, java
 
     emit("java", "run", "找 Java 21…")
     exe, major = java.find_java(settings, 21, exact=True)
@@ -366,6 +366,16 @@ def run(mode: str = "offline", *, port: int = 8413, emit: Emit = emit_plain,
     os.environ.setdefault("TEMP", str(_tmp))
     mode = "offline" if mode not in ("offline", "online") else mode
     settings = settings or load_settings()
+    # 窗口模式靠 D3D12 / Vulkan，没显卡时连第一帧都画不出来 —— 提前认输，换成网页。
+    if mode in ("auto", "window"):
+        _gpu = gpu.detect()
+        if _gpu.get("ok"):
+            emit("gpu", "ok", gpu.describe(_gpu))
+        else:
+            emit("gpu", "warn", gpu.describe(_gpu))
+            if mode == "window":
+                emit("plan", "warn", f"没有 GPU 渲染能力，改用网页模式（{_gpu.get('reason') or '未知原因'}）")
+            mode = "web"
     emit("plan", "ok", f"{'离线（包内）' if mode == 'offline' else '在线（镜像最新）'} · 端口 {port}")
     py = Path(sys.executable)
 
