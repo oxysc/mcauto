@@ -564,6 +564,23 @@ def create_app(
         return memory_mod.apply_balloon(settings)
 
 
+    @app.post("/api/shutdown")
+    def api_shutdown() -> dict[str, Any]:
+        """关掉窗口时用：先把所有服务器停干净，再让面板自己退出。"""
+
+        result = host_mod.stop_all(settings, timeout=20.0, log=lambda _m: None)
+        import os
+        import threading
+
+        def _bye() -> None:
+            import time
+
+            time.sleep(0.8)
+            os._exit(0)
+
+        threading.Thread(target=_bye, name="mcauto-shutdown", daemon=True).start()
+        return {"ok": True, "stopped": result.get("stopped", [])}
+
     @app.get("/api/gpu")
     def api_gpu() -> dict[str, Any]:
         """有没有 GPU 渲染能力（窗口模式靠它）。"""
