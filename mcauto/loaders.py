@@ -24,7 +24,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import http, tuning
+from . import crash, http, tuning
 from .config import (
     FABRIC_META,
     FORGE_MAVENS,
@@ -65,6 +65,15 @@ DEFAULT_JVM_FLAGS = [
 ]
 
 
+_HEAP_FLAG_PREFIXES = ("-Xms", "-Xmx", "-XX:InitialHeapSize=", "-XX:MaxHeapSize=",
+                        "-XX:SoftMaxHeapSize=", "-XX:MinHeapSize=")
+
+
+def _is_heap_flag(flag: str) -> bool:
+    """这条 JVM 参数是不是在指定堆大小（大小由 meta.memory 统一管）。"""
+    return flag.startswith(_HEAP_FLAG_PREFIXES)
+
+
 @dataclass
 class Launcher:
     kind: str
@@ -74,13 +83,24 @@ class Launcher:
     notes: list[str] = field(default_factory=list)
 
     def command(self, java: Path | str, memory: str, *, extra: list[str] | None = None) -> list[str]:
-        heap = f"-Xms{memory}".replace("G", "G")
+        """拼 argv。堆统一写成 ``-Xms<MB>M`` / ``-Xmx<MB>M``。
+
+        ``memory`` 是自由文本（CLI、面板、向导都让人手打），所以先规范化：
+        JVM 认的裸数字单位是**字节**，把 ``5120`` 当 MB 写的人会得到一个 5 KB
+        的堆，报错只有一行 ``Too small maximum heap``，完全看不出是单位问题。
+        规范化失败会抛 :class:`crash.HeapError`，在起进程之前就把话说清楚。
+        """
+        heap = crash.normalize_memory(memory)
+        # 堆内存只有一个真相（meta.memory）。用户/预设写在 jvm_flags 里的
+        # -Xms/-Xmx/-XX:*HeapSize* 必须剥掉：留着就是两个 -Xms，JVM 取最后一个，
+        # 把堆调小之后会变成 "Initial heap size set to a larger value than the
+        # maximum heap size"，等于把一句配置错误翻译成了天书。
+        flags = [f for f in (*self.jvm_flags, *(extra or [])) if not _is_heap_flag(f)]
         argv: list[str] = [
             str(java),
-            f"-Xms{memory}",
-            f"-Xmx{memory}",
-            *self.jvm_flags,
-            *(extra or []),
+            f"-Xms{heap}",
+            f"-Xmx{heap}",
+            *flags,
             *self.args,
         ]
         return argv
