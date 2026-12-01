@@ -484,6 +484,52 @@ def _read_key() -> str:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+# --------------------------------------------------------------------------- 体检
+
+
+def check(*, port: int = 8413, settings: Settings | None = None) -> int:
+    """只体检，不开服：跑到「Java 备好」就停，不起面板、不开浏览器。
+
+    单文件启动器菜单里的「4) 检测环境」走这里。以前是把 ``--menu`` 传给
+    argparse，而它根本没有这个参数——直接报 usage 退出去，看着像"检测失败"。
+    现在 ``--check`` / ``--menu`` 是同一个东西，两个都认。
+    """
+    settings = settings or load_settings()
+    mode = "offline"  # 单文件里跑，包一定在本地
+    py = Path(sys.executable)
+    print(f"  mcauto 一键开服 v{__version__} · 环境检测（不会启动服务器）\n")
+
+    fails: list[str] = []
+    ok, root = _stage_preflight(emit_plain, mode)
+    if not ok:
+        fails.append("离线包")
+
+    if _stage_python(emit_plain):
+        # 依赖/核心/Java 都要用解释器和包路径，前面挂了就没必要再往下试
+        if _stage_deps(emit_plain, mode, root, py):
+            if _stage_core(emit_plain, mode, root, py):
+                if not _stage_java(emit_plain, mode, settings):
+                    fails.append("Java")
+            else:
+                fails.append("核心文件")
+        else:
+            fails.append("Python 依赖")
+    else:
+        fails.append("Python")
+
+    busy = _panel_already_up(port)
+    emit_plain("panel", "ok" if busy else "skip",
+               f"端口 {port} " + ("已经有一个面板在跑" if busy else "空着，可以直接开服"))
+
+    print()
+    if fails:
+        print(f"  结论：{len(fails)} 项没通过（{'、'.join(fails)}）。上面的 ✗ 那几行就是原因。")
+        print("  多半是包没解压全，或者系统缺 python3-venv。重跑一次单文件可以修掉前者。")
+        return 1
+    print("  结论：一切正常，可以开服。回到菜单选 1/2/3 就行。")
+    return 0
+
+
 # --------------------------------------------------------------------------- 入口
 
 
@@ -497,12 +543,18 @@ def main(argv: list[str] | None = None) -> int:
                     help="上报格式：GUI 读 tsv，脚本读 json")
     ap.add_argument("--no-browser", action="store_true", help="不要自动开浏览器")
     ap.add_argument("--tui", action="store_true", help="终端界面（Linux/VPS 用）")
+    # --menu 是 Windows 单文件菜单「4) 只检测环境」传过来的老名字，保留成别名，
+    # 不然那个已经发出去的 exe 点 4 只会看到 argparse 的 usage。
+    ap.add_argument("--check", "--menu", dest="check", action="store_true",
+                    help="只检测环境，不启动（菜单里的「4) 检测」）")
     args = ap.parse_args(argv)
 
     settings = load_settings()
     port = args.port or settings.web_port or 8413
     browser = not args.no_browser
 
+    if args.check:
+        return check(port=port, settings=settings)
     if args.tui:
         return tui(port, args.mode, browser)
 
