@@ -247,23 +247,20 @@ def neoforge_artifact(mc_version: str, nf_version: str) -> tuple[str, str]:
     1.20.1 的 NeoForge 还叫 ``net/neoforged/forge``，版本串带 MC 前缀；
     1.20.2 之后改成 ``net/neoforged/neoforge``，版本串就是 21.x.y 这种。
     """
-    ver = nf_version.strip()
-    if _mc_minor_at_most(mc_version, 20, 1) or ver.startswith("1."):
+    ver = (nf_version or "").strip()
+    if mc_version and ver.startswith(mc_version + "-"):
+        ver = ver[len(mc_version) + 1 :]
+    if _mc_minor_at_most(mc_version, 20, 1):
         full = ver if ver.startswith("1.") else f"{mc_version}-{ver}"
         return f"net/neoforged/forge/{full}/forge-{full}-installer.jar", full
     return f"net/neoforged/neoforge/{ver}/neoforge-{ver}-installer.jar", ver
-
-
 def _mc_minor_at_most(mc_version: str, major: int, minor: int) -> bool:
-    nums = re.findall(r"\d+", mc_version or "")
-    if len(nums) < 2:
-        return False
-    try:
-        return (int(nums[0]), int(nums[1])) <= (major, minor)
-    except ValueError:
-        return False
-
-
+    nums = [int(n) for n in re.findall(r"\d+", mc_version or "")]
+    if len(nums) >= 3:
+        return (nums[1], nums[2]) <= (major, minor)
+    if len(nums) == 2:
+        return (nums[1], 0) <= (major, minor)
+    return False
 def install_neoforge(
     server_dir: Path,
     mc_version: str,
@@ -379,17 +376,18 @@ def paper_latest_build(mc_version: str, *, channel: str = "STABLE") -> PaperBuil
 
 
 def paper_recommended_flags(mc_version: str) -> list[str]:
-    """PaperMC v3 会给出该版本推荐的 JVM 参数，直接拿来用。"""
+    """PaperMC v3 会给出该版本推荐的 JVM 参数，直接拿来用.
+
+    v3 的 /projects/paper/versions 返回的是 ``{"versions": {版本线: [版本]}}`` 这样的
+    映射，单个版本的信息要去 ``/projects/paper/versions/{id}`` 取。
+    """
     try:
-        data = http.get_json(f"{PAPER_FILL}/projects/paper/versions", timeout=60)
+        data = http.get_json(f"{PAPER_FILL}/projects/paper/versions/{mc_version}", timeout=60)
+        ver = data.get("version") or {}
+        flags = ((ver.get("java") or {}).get("flags") or {}).get("recommended") or []
+        return [str(f) for f in flags] or tuning.default_jvm_flags()
     except Exception:  # noqa: BLE001
         return tuning.default_jvm_flags()
-    for entry in data.get("versions") or []:
-        ver = entry.get("version") or {}
-        if ver.get("id") == mc_version:
-            flags = ((ver.get("java") or {}).get("flags") or {}).get("recommended") or []
-            return [str(f) for f in flags] or tuning.default_jvm_flags()
-    return tuning.default_jvm_flags()
 
 
 def install_paper(
