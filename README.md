@@ -2,8 +2,6 @@
 
 **Minecraft 开服自动化：一个 exe 双击起来，剩下的交给它。**
 
-> 第一次用？看 [上手教程](docs/GUIDE.md)：Windows/Linux 单文件、端口怎么放开、朋友怎么连、怎么升级。
-
 自己拼整合包、写启动参数、配 `server.properties`、盯着日志、手动存盘、崩了手动重启、备份忘做三天 —— 这些事都该由工具干。mcauto 把整条链子收进一个原生窗口：从 Modrinth 一键装服务端整合包，到崩了自动拉起来，到起不来的时候告诉你为什么。
 
 原生 exe（Rust + Rune，零 Python 依赖），Linux VPS 走同一套 Python 内核的命令行。
@@ -24,13 +22,8 @@
 ## 目录
 
 - [30 秒上手](#30-秒上手)
-- [完整上手教程](docs/GUIDE.md)
 - [界面一览](#界面一览)
-- [网页版：同一套设计语言](#网页版同一套设计语言)
 - [一键开服](#一键开服双击一个-exe-就开起来)
-- [多连接下载](#多连接下载)
-- [上传压缩包转服务端（实验性）](#上传压缩包转服务端实验性)
-- [一键远端开服（发给别人用）](#一键远端开服发给别人用)
 - [起不来的时候，它告诉你怎么回事](#起不来的时候它告诉你怎么回事)
 - [开服体检](#开服体检先说清楚为什么开不起来)
 - [跑分](#跑分在一个一次性世界里量不碰你的存档)
@@ -48,27 +41,17 @@
 **Windows（推荐）**
 
 ```
-双击 mcauto-1.22.5-onefile.exe     ← 就这一步。检测 → 装依赖 → 装 Java → 起面板 → 开浏览器
+解压 mcauto-offline-1.20.0-windows-x64.zip
+双击 Setup-Offline.cmd        ← 装依赖，全程不联网
+双击 mcauto.exe               ← 一键开服窗口 → 起来后自动开面板
 ```
-
-要装到没有网络的环境，用离线包：解压 `mcauto-offline-1.22.5-windows-x64.zip` →
-`Setup-Offline.cmd`（全程 `--no-index`，不联网）→ `mcauto.exe`。
 
 **Linux VPS**
 
 ```bash
-chmod +x mcauto-1.22.5-linux-x86_64
-./mcauto-1.22.5-linux-x86_64        # 首跑解压 + 建 venv，然后给文字菜单
-```
-
-菜单和 Windows 一致：`1 窗口 / 2 网页 / 3 终端 / 4 只检测环境 / q 退出`，
-没有终端（systemd、nohup）时默认走网页模式；`--check` 只体检不起服务。
-
-要装成系统服务就用离线包：
-
-```bash
-tar xf mcauto-offline-1.22.5-linux-x64.tar.gz
-cd mcauto-offline-1.22.5-linux-x64 && sh install-offline.sh
+tar xf mcauto-offline-1.20.0-linux-x64.tar.gz
+cd mcauto-offline-1.20.0-linux-x64
+sh install-offline.sh
 sh mcauto-launch.sh          # 终端界面：↑↓ 选离线/在线，Enter 开服
 ```
 
@@ -110,18 +93,6 @@ mcauto start 我的服 && mcauto logs 我的服 -f    # 起服并跟日志
 </tr>
 </table>
 
-## 网页版：同一套设计语言
-
-面板就是一套 H5：`mcauto web --port 8413`，或者双击起完自动打开。配色、圆角、字号、按钮
-尺寸和原生客户端是同一份令牌（`shared/theme.json` → `--p-*`），六套配色（镜面 / 极光 / 樱雾 /
-森野 / 琥珀 / 石墨）两边一一对应。
-
-宽屏下左右两条侧栏常驻（236px + 134px）：左边是实例列表，右边是页签——平时只有图标，
-鼠标放上去才放大并从右侧浮出名字。滚动时卡片会轻微放大上浮，顶部指标卡滚出视口时缩小淡出
-（`prefers-reduced-motion` 下全部关掉）。
-
-![网页版首页](docs/images/home-sections.png)
-
 ## 一键开服：双击一个 exe 就开起来
 
 ![一键开服](docs/images/launch.png)
@@ -132,7 +103,7 @@ mcauto start 我的服 && mcauto logs 我的服 -f    # 起服并跟日志
 ✓ 检查离线包      vendor · jar 3 · 轮子 28 · JDK 1
 ✓ 准备 Python     3.12.10（包内自带）
 ✓ 安装面板依赖    用包里的轮子装好了，全程没联网
-· 安装 mcauto     已经是 1.22.5，跳过
+· 安装 mcauto     已经是 1.20.0，跳过
 ✓ 准备 Java       Java 21 · jdk-21.0.13.1+2
 ✓ 启动面板        http://127.0.0.1:8413/ 已就绪
 ✓ 打开面板
@@ -236,67 +207,9 @@ mcauto start 我的服 && mcauto logs 我的服 -f    # 起服并跟日志
 | `mcauto upgrade` | 查新版本（默认只提示，不自动换包） |
 | `mcauto uninstall [--purge-data]` | 卸载（写脚本，退出后自己删） |
 
-## 多连接下载
-
-一个 52 MB 的 Paper 从海外源下来，单条 TCP 在丢包 25% 的线路上只有 150 KB/s，20 分钟才下完。
-`http.download()` 现在会先探 `Content-Length` + `Accept-Ranges`（HEAD，不行再用
-`Range: bytes=0-0` 看 206），能切就切成 N 段并发拉：
-
-- 每段写 `<文件>.parts/NNN.part`，断了能续；最后按顺序拼成 `<文件>.part` 再走原来的
-  大小 / sha1 / sha512 校验
-- 线程数 `MCAUTO_DL_THREADS`（默认 8，1–16）；小于 2 MB 或服务器不支持 Range 时自动单连接
-- 任何一段失败就整体退回单连接，并清理半成品
-
-同一个 52.3 MB 的文件：单连接 15.8 s（3.31 MB/s）→ 8 线程 7.6 s（6.84 MB/s）；
-16 路并发在跨境慢链路上能把 150 KB/s 拉到约 3 MB/s。
-
-## 上传压缩包转服务端（实验性）
-
-手头已经有整合包了（别人给的 `.zip`、Modrinth 的 `.mrpack`、客户端整合包都行），
-不用再装一遍：新建服务器时选**上传压缩包**，把文件拖进去，它拆开看一下再决定怎么装。
-
-![上传压缩包](docs/images/upload.png)
-
-它会做的事：
-
-- **认格式**：`modrinth.index.json` → 整合包；`manifest.json` → CurseForge；`mmc-pack.json` → Prism；
-  `eula.txt` / `server.properties` 在根上 → 服务端包。认出来就按装载器装（fabric / forge / neoforge / quilt / paper）。
-- **分 mod**：读每个 jar 的 `fabric.mod.json`（`"environment": "client"`）、`META-INF/neoforge.mods.toml`
-  （`clientSideOnly = true`），再退回文件名特征。客户端专用的（sodium / iris / optifine / xaero / journeymap …）
-  留在客户端，不进服务端。
-- **认目录**：`mods/` 全递归（子目录也算）；`config` `defaultconfigs` `kubejs` `scripts` `datapacks`
-  `structures` `world` `serverconfig` `global_packs` 保留；`resourcepacks` `shaderpacks` `screenshots`
-  `logs` `crash-reports` `options.txt` `servers.dat` `usercache.json` 丢掉。
-- **摊平打包器目录**：`overrides/` `client-overrides/` `server-overrides/` `extra/` `objects/`
-  这些是打包器塞自定义内容的地方，先摊平再分类——很多整合包的东西就在这儿，不在 `mods/` 里。
-- **认存档**：`saves/` 搬到 `world/`（默认不搬，勾了才搬）。
-
-转换完给一份报告：装了多少个服务端 mod、剔了多少个客户端 mod（带原因）、保留了哪些目录、
-搬了哪个存档、有没有拿不准的。拿不准的会写进「需要人工复核」，第一次启动前先看一眼日志。
-
-> 这是实验性功能。模组生态里没有标准，任何自动分类都会有漏网的——转换结果永远要在
-> 第一次启动后确认一遍。
-
-## 一键远端开服（发给别人用）
-
-`remote-shortcuts/_bootstrap.ps1` 能把整套流程压成一个自包含的 `.cmd`：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\_bootstrap.ps1 `
-  -ServerHost zjl.rainplay.cn -SshPort 43622 -McAddr zjl.rainplay.cn:29250
-```
-
-它做五件事：配免密（只输一次密码）→ 起 SSH 隧道 → 连面板 → 没实例就装、有实例就启 →
-在桌面落三个快捷方式（面板 / 远程桌面 / Minecraft 直连）。换别人的机器只要改参数。
-
 ## 自己会查验新版本
 
-- 数据源固定是 `woduofen-cloud/mcauto` 的 **GitHub Releases 最新版**（`/releases/latest`，
-  6 小时缓存，不挡首屏）
-- 资产按命名约定挑：Windows 是 `mcauto-offline-<版本>-windows-x64.zip`，Linux 是
-  `mcauto-offline-<版本>-linux-x64.tar.gz`；挑不到再退回名字里带平台关键字的任意包
-- GitHub 给了 `digest`（sha256）就跟着校验，老 release 没有就明说"这版没摘要"
-
+- 面板启动后在后台问一次 GitHub Releases（6 小时缓存，不挡首屏）
 - 客户端「设置 → 关于与更新」里能看当前/最新/更新说明，点「检查更新」「下载并准备安装」
 - 下载到 `.mcauto-update/`，并在包目录写 `apply-update.cmd` —— **关掉 mcauto 后双击它**完成替换（Windows 换不掉正在运行的 exe）
 - 策略 `auto_update`：`off` 不查 / `notify` 只提示（默认）/ `download` 顺手下好
@@ -355,8 +268,7 @@ sudo systemctl enable --now mcauto@我的服
 - **气球驱动没在真实 VM 上验证过**（开发机是裸机），代码路径和单测都在，但只有你上 VPS 才算真验
 - **Windows 跑 Geekbench 要下 ~200 MB 官方包**（走 `cdn.geekbench.com`，暂无国内镜像）
 - **Ray tracing / 光追**：这是 Minecraft 服务端工具，与此无关；模拟器那套优化在另一个项目里
-- **网页版和原生客户端是两套界面**：功能对齐（安装、启停、玩家、插件、世界、公网、诊断、
-  备份、任务、信息都在），但样式各自实现；客户端多一个原生窗口壳，网页版多一层「在浏览器里就能用」
+- **面板网页版**只保留基础页签；完整界面在原生客户端里（这一版按需求只做 exe）
 - **`stop()` 的强杀兜底是 90 秒**：超大整合包关服可能超过，超时会强杀（世界已 `save-all`，不会坏档）
 
 ## 常见问题
