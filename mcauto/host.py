@@ -598,6 +598,7 @@ class Supervisor:
             )
         return {
             "alive": True,
+            "paused": paused(self.settings),
             "started_at": datetime.fromtimestamp(self.started_at).isoformat(timespec="seconds"),
             "uptime_s": int(time.time() - self.started_at),
             "tick_s": self.tick,
