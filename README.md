@@ -29,6 +29,7 @@
 - [网页版：同一套设计语言](#网页版同一套设计语言)
 - [一键开服](#一键开服双击一个-exe-就开起来)
 - [多连接下载](#多连接下载)
+- [上传压缩包转服务端（实验性）](#上传压缩包转服务端实验性)
 - [一键远端开服（发给别人用）](#一键远端开服发给别人用)
 - [起不来的时候，它告诉你怎么回事](#起不来的时候它告诉你怎么回事)
 - [开服体检](#开服体检先说清楚为什么开不起来)
@@ -47,17 +48,17 @@
 **Windows（推荐）**
 
 ```
-双击 mcauto-1.22.4-onefile.exe     ← 就这一步。检测 → 装依赖 → 装 Java → 起面板 → 开浏览器
+双击 mcauto-1.22.5-onefile.exe     ← 就这一步。检测 → 装依赖 → 装 Java → 起面板 → 开浏览器
 ```
 
-要装到没有网络的环境，用离线包：解压 `mcauto-offline-1.22.4-windows-x64.zip` →
+要装到没有网络的环境，用离线包：解压 `mcauto-offline-1.22.5-windows-x64.zip` →
 `Setup-Offline.cmd`（全程 `--no-index`，不联网）→ `mcauto.exe`。
 
 **Linux VPS**
 
 ```bash
-chmod +x mcauto-1.22.4-linux-x86_64
-./mcauto-1.22.4-linux-x86_64        # 首跑解压 + 建 venv，然后给文字菜单
+chmod +x mcauto-1.22.5-linux-x86_64
+./mcauto-1.22.5-linux-x86_64        # 首跑解压 + 建 venv，然后给文字菜单
 ```
 
 菜单和 Windows 一致：`1 窗口 / 2 网页 / 3 终端 / 4 只检测环境 / q 退出`，
@@ -66,8 +67,8 @@ chmod +x mcauto-1.22.4-linux-x86_64
 要装成系统服务就用离线包：
 
 ```bash
-tar xf mcauto-offline-1.22.4-linux-x64.tar.gz
-cd mcauto-offline-1.22.4-linux-x64 && sh install-offline.sh
+tar xf mcauto-offline-1.22.5-linux-x64.tar.gz
+cd mcauto-offline-1.22.5-linux-x64 && sh install-offline.sh
 sh mcauto-launch.sh          # 终端界面：↑↓ 选离线/在线，Enter 开服
 ```
 
@@ -131,7 +132,7 @@ mcauto start 我的服 && mcauto logs 我的服 -f    # 起服并跟日志
 ✓ 检查离线包      vendor · jar 3 · 轮子 28 · JDK 1
 ✓ 准备 Python     3.12.10（包内自带）
 ✓ 安装面板依赖    用包里的轮子装好了，全程没联网
-· 安装 mcauto     已经是 1.22.4，跳过
+· 安装 mcauto     已经是 1.22.5，跳过
 ✓ 准备 Java       Java 21 · jdk-21.0.13.1+2
 ✓ 启动面板        http://127.0.0.1:8413/ 已就绪
 ✓ 打开面板
@@ -248,6 +249,33 @@ mcauto start 我的服 && mcauto logs 我的服 -f    # 起服并跟日志
 
 同一个 52.3 MB 的文件：单连接 15.8 s（3.31 MB/s）→ 8 线程 7.6 s（6.84 MB/s）；
 16 路并发在跨境慢链路上能把 150 KB/s 拉到约 3 MB/s。
+
+## 上传压缩包转服务端（实验性）
+
+手头已经有整合包了（别人给的 `.zip`、Modrinth 的 `.mrpack`、客户端整合包都行），
+不用再装一遍：新建服务器时选**上传压缩包**，把文件拖进去，它拆开看一下再决定怎么装。
+
+![上传压缩包](docs/images/upload.png)
+
+它会做的事：
+
+- **认格式**：`modrinth.index.json` → 整合包；`manifest.json` → CurseForge；`mmc-pack.json` → Prism；
+  `eula.txt` / `server.properties` 在根上 → 服务端包。认出来就按装载器装（fabric / forge / neoforge / quilt / paper）。
+- **分 mod**：读每个 jar 的 `fabric.mod.json`（`"environment": "client"`）、`META-INF/neoforge.mods.toml`
+  （`clientSideOnly = true`），再退回文件名特征。客户端专用的（sodium / iris / optifine / xaero / journeymap …）
+  留在客户端，不进服务端。
+- **认目录**：`mods/` 全递归（子目录也算）；`config` `defaultconfigs` `kubejs` `scripts` `datapacks`
+  `structures` `world` `serverconfig` `global_packs` 保留；`resourcepacks` `shaderpacks` `screenshots`
+  `logs` `crash-reports` `options.txt` `servers.dat` `usercache.json` 丢掉。
+- **摊平打包器目录**：`overrides/` `client-overrides/` `server-overrides/` `extra/` `objects/`
+  这些是打包器塞自定义内容的地方，先摊平再分类——很多整合包的东西就在这儿，不在 `mods/` 里。
+- **认存档**：`saves/` 搬到 `world/`（默认不搬，勾了才搬）。
+
+转换完给一份报告：装了多少个服务端 mod、剔了多少个客户端 mod（带原因）、保留了哪些目录、
+搬了哪个存档、有没有拿不准的。拿不准的会写进「需要人工复核」，第一次启动前先看一眼日志。
+
+> 这是实验性功能。模组生态里没有标准，任何自动分类都会有漏网的——转换结果永远要在
+> 第一次启动后确认一遍。
 
 ## 一键远端开服（发给别人用）
 
