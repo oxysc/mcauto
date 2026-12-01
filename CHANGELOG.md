@@ -1,3 +1,12 @@
+## v1.22.9 — 上传压缩包转服务端落地、NeoForge 版本判定修复
+
+- 修复 `_mc_minor_at_most()` 把 MC 版本的 `1.` 当主版本号，导致 1.21.x 走 1.20.1 老布局（`net/neoforged/forge/…` 404）；现在 1.21.1 → `net/neoforged/neoforge/21.1.266/`
+- 修复 `neoforge_artifact()` 未剥离 `mc_version-` 前缀
+- 服务端包整包保留：只跳过 logs / crash-reports / screenshots
+- 识别侧从 `libraries/net/neoforged/neoforge/<ver>`、`run.bat` 推断加载器与 MC 版本
+- 网页版 `api()` 增加 30 秒超时
+- 仓库结构修正：删嵌套 `mcauto/mcauto/`，补 `convert.py`、`theme_gen.rs`、`shared/theme.json`、`_bootstrap.ps1`
+
 ## v1.22.8 — 服务端包整包保留，认得出 neoforge
 
 **不再丢目录。** 以前转换/安装按白名单判定，`tacz/`、`trees/`、`runtime/`、`.pg-native/` 这类不认识的目录算作「丢弃」，
