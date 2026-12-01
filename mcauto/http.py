@@ -12,11 +12,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import os
+import shutil
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -150,14 +153,42 @@ def download(
         print(f"  [warn] 用离线包失败（{exc}），改走网络", file=sys.stderr)
 
     last_err: Exception | None = None
+    tmp = dest.with_name(dest.name + ".part")
+
+    # ---- 1) 先试多连接：国际线路丢包重的时候，单条 TCP 流会被打出屎 ----
+    threads = _threads()
+    total, ranges_ok = 0, False
+    if threads > 1:
+        try:
+            total, ranges_ok = _probe(url, timeout=min(timeout, 20.0))
+        except Exception:  # noqa: BLE001 - 探路失败就当不支持
+            total, ranges_ok = 0, False
+    if size and not total:
+        total = int(size)
+
+    prog = Progress(label or dest.name, total) if progress else None
+    if ranges_ok and total >= PARALLEL_MIN and threads > 1:
+        for attempt in range(1, retries + 1):
+            try:
+                _parallel(url, dest, total, threads=threads, timeout=timeout, prog=prog)
+                _finalize(tmp, dest, sha1, sha512, size)
+                return dest
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                if attempt < retries:
+                    time.sleep(min(2**attempt, 8))
+        print(f"  [warn] 多连接下载没成（{last_err}），退回单连接", file=sys.stderr)
+        _clean_parts(dest)
+
+    # ---- 2) 单连接兜底（老路子） ----
     for attempt in range(1, retries + 1):
-        tmp = dest.with_name(dest.name + ".part")
         try:
             req = _request(url)
             with urllib.request.urlopen(req, timeout=timeout, context=context()) as resp, tmp.open("wb") as f:
-                total = int(resp.headers.get("Content-Length") or 0) or (size or 0)
+                head_total = int(resp.headers.get("Content-Length") or 0)
+                if prog and not prog.total:
+                    prog.total = head_total or (size or 0)
                 h1, h512 = hashlib.sha1(), hashlib.sha512()
-                prog = Progress(label or dest.name, total) if progress else None
                 written = 0
                 while True:
                     chunk = resp.read(_CHUNK)
@@ -174,7 +205,7 @@ def download(
             if sha1 and h1.hexdigest().lower() != sha1.lower():
                 raise ValueError(f"sha1 不匹配: 期望 {sha1} 实际 {h1.hexdigest()}")
             if sha512 and h512.hexdigest().lower() != sha512.lower():
-                raise ValueError(f"sha512 不匹配（文件可能被截断或被篡改）")
+                raise ValueError("sha512 不匹配（文件可能被截断或被篡改）")
             if size and tmp.stat().st_size != size:
                 raise ValueError(f"大小不匹配: 期望 {size} 实际 {tmp.stat().st_size}")
             os.replace(tmp, dest)
@@ -188,6 +219,156 @@ def download(
             if attempt < retries:
                 time.sleep(min(2**attempt, 10))
     raise OSError(f"下载失败（已重试 {retries} 次）{url}\n  最后错误: {last_err}")
+
+
+# ---------------------------------------------------------------- 多连接实现
+
+PARALLEL_MIN = 2 * 1024 * 1024  # 小于 2MB 就别开线程了，握手开销不值
+_DEFAULT_THREADS = 8
+
+
+def _threads() -> int:
+    """并发连接数，``MCAUTO_DL_THREADS`` 可覆盖（1 就是关掉多连接）。"""
+    try:
+        n = int(os.environ.get("MCAUTO_DL_THREADS", "") or _DEFAULT_THREADS)
+    except ValueError:
+        n = _DEFAULT_THREADS
+    return max(1, min(n, 16))
+
+
+def _probe(url: str, *, timeout: float) -> tuple[int, bool]:
+    """问一句：这个文件多大、支不支持 Range。返回 (总字节, 能否分段)。"""
+    try:
+        with urllib.request.urlopen(_request(url, method="HEAD"), timeout=timeout, context=context()) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            accept = (resp.headers.get("Accept-Ranges") or "").lower()
+            if total > 0:
+                return total, "bytes" in accept
+    except Exception:  # noqa: BLE001 - 有些 CDN 不给 HEAD
+        pass
+    try:
+        with urllib.request.urlopen(
+            _request(url, headers={"Range": "bytes=0-0"}), timeout=timeout, context=context()
+        ) as resp:
+            if resp.status == 206:
+                cr = resp.headers.get("Content-Range") or ""
+                if "/" in cr:
+                    try:
+                        return int(cr.rsplit("/", 1)[1]), True
+                    except ValueError:
+                        pass
+    except Exception:  # noqa: BLE001
+        pass
+    return 0, False
+
+
+def _clean_parts(dest: Path) -> None:
+    shutil.rmtree(dest.with_name(dest.name + ".parts"), ignore_errors=True)
+
+
+def _parallel(url: str, dest: Path, total: int, *, threads: int, timeout: float, prog: Progress | None) -> None:
+    """分段并发拉到 ``<name>.parts/``，再按顺序拼成 ``<name>.part``。
+
+    每个分片独立落盘、支持断点续传：重跑时已下完的分片直接跳过，
+    只对没下完的补 Range 请求。中途断了不白下。
+    """
+    part_dir = dest.with_name(dest.name + ".parts")
+    part_dir.mkdir(parents=True, exist_ok=True)
+    span = total // threads
+    ranges: list[tuple[int, int, int]] = []
+    for i in range(threads):
+        start = i * span
+        end = total - 1 if i == threads - 1 else start + span - 1
+        ranges.append((i, start, end))
+
+    lock = threading.Lock()
+    written = [0] * threads
+
+    def worker(i: int, start: int, end: int) -> None:
+        path = part_dir / f"{i:03d}.part"
+        need = end - start + 1
+        have = path.stat().st_size if path.is_file() else 0
+        if have > need:
+            path.unlink(missing_ok=True)
+            have = 0
+        if have == need:
+            with lock:
+                written[i] = have
+                if prog:
+                    prog.update(sum(written))
+            return
+        last: BaseException | None = None
+        for attempt in range(1, 4):
+            try:
+                req = _request(url, headers={"Range": f"bytes={start + have}-{end}"})
+                with urllib.request.urlopen(req, timeout=min(timeout, 45.0), context=context()) as resp:
+                    if have and resp.status != 206:
+                        raise ValueError("服务器忽略 Range，转单连接更稳")
+                    started_at = time.monotonic()
+                    started_have = have
+                    with path.open("ab") as f:
+                        while True:
+                            block = resp.read(_CHUNK)
+                            if not block:
+                                break
+                            f.write(block)
+                            have += len(block)
+                            # 一条连接可能一直"细水长流"撑着不报错：60 秒内挪不动 512 KB
+                            # 就当它废了，抛出去换一条连接重试（比干等十分钟强）。
+                            if time.monotonic() - started_at > 60 and have - started_have < 512 * 1024:
+                                raise OSError(
+                                    f"分片 {i} 60 秒只下了 {(have - started_have) // 1024} KB，换连接重试"
+                                )
+                            if prog:
+                                with lock:
+                                    written[i] = have
+                                    prog.update(sum(written))
+                if path.stat().st_size == need:
+                    return
+                raise ValueError(f"分片 {i} 长度不对: {path.stat().st_size}/{need}")
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                have = path.stat().st_size if path.is_file() else 0
+                if have > need:
+                    path.unlink(missing_ok=True)
+                    have = 0
+                else:
+                    with lock:
+                        written[i] = have
+                if attempt < 3:
+                    time.sleep(min(2**attempt, 6))
+        raise OSError(f"分片 {i} 失败: {last}")
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
+            for fut in [pool.submit(worker, i, s, e) for i, s, e in ranges]:
+                fut.result()
+        merged = dest.with_name(dest.name + ".part")
+        with merged.open("wb") as out:
+            for i, _s, _e in ranges:
+                with (part_dir / f"{i:03d}.part").open("rb") as src:
+                    shutil.copyfileobj(src, out, _CHUNK)
+    finally:
+        if prog:
+            prog.done_line()
+
+
+def _finalize(tmp: Path, dest: Path, sha1: str | None, sha512: str | None, size: int | None) -> None:
+    """校验合并后的文件，通过才原子改名到 dest。"""
+    if size and tmp.stat().st_size != size:
+        raise ValueError(f"大小不匹配: 期望 {size} 实际 {tmp.stat().st_size}")
+    if sha1 or sha512:
+        h1, h512 = hashlib.sha1(), hashlib.sha512()
+        with tmp.open("rb") as f:
+            for chunk in iter(lambda: f.read(_CHUNK), b""):
+                h1.update(chunk)
+                h512.update(chunk)
+        if sha1 and h1.hexdigest().lower() != sha1.lower():
+            raise ValueError(f"sha1 不匹配: 期望 {sha1} 实际 {h1.hexdigest()}")
+        if sha512 and h512.hexdigest().lower() != sha512.lower():
+            raise ValueError("sha512 不匹配（文件可能被截断或被篡改）")
+    os.replace(tmp, dest)
+    _clean_parts(dest)
 
 
 def get_bytes(url: str, *, timeout: float = DEFAULT_TIMEOUT, retries: int = 3, limit: int | None = None) -> bytes:
