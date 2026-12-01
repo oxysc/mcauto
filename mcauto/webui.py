@@ -20,63 +20,112 @@ CSS/HTML 塞在路由文件里，改一个颜色要翻过一堆 ``@app.get``。
 """
 
 CSS = r"""
+/* ===== 由 mcauto/shared/theme.json 生成（勿手改）===== */
+/* 与原生客户端的配色/尺寸同源；后续把旧的 --accent 等替换成 --p-* 即可完成统一 */
 :root{
-  /* 不再是纯黑：底子偏深靛蓝，靠极光色块撑层次，面板比背景"亮"而不是"更黑" */
-  --bg:#0a0918; --bg2:#0f0d24; --panel:#15132c; --panel2:#1b1838; --raise:#241f47;
-  --line:#2a2550; --line2:#3a3266; --line3:#4f4488;
-  --text:#eef0fb; --dim:#a9add0; --dim2:#767aa0;
-  --acc:#8b5cf6; --acc2:#22d3ee; --acc3:#f472b6;
-  --ok:#2dd4a7; --warn:#f7b955; --bad:#ff5f6d; --gold:#fbbf24;
-  --radius:16px; --radius2:12px;
-  --shadow:0 18px 48px rgba(6,4,20,.55), 0 2px 6px rgba(6,4,20,.35);
-  --glass:linear-gradient(180deg,rgba(255,255,255,.065),rgba(255,255,255,.02));
-  --mono:ui-monospace,SFMono-Regular,"Cascadia Mono",Consolas,"Liberation Mono",monospace;
-  /* 极光层的三个色块 + 背景上中下三段：整套配色都从这几个变量派生，
-     换主题时只换变量，不动任何一条规则（见下面 [data-theme] 那几组） */
-  --aur1:rgba(124,58,237,.30); --aur2:rgba(34,211,238,.18); --aur3:rgba(244,114,182,.15);
-  --bg-top:#0c0a1e; --bg-bottom:#08071a;
+  --p-bg-top:#0a0b14;
+  --p-bg-bottom:#060710;
+  --p-accent:#a78bfa;
+  --p-accent2:#22d3ee;
+  --p-glass-alpha:0.045;
+  --p-metal-1:#7c5cff;
+  --p-metal-2:#c4b5fd;
+  --p-metal-3:#22d3ee;
+  --p-sidebar-w:236px;
+  --p-sidebar-strip:22px;
+  --p-rail-w:134px;
+  --p-rail-strip:22px;
+  --p-content-pad:18px;
+  --p-radius-sm:6px;
+  --p-radius-md:8px;
+  --p-radius-lg:12px;
+}
+/* 六个调色板 = 原生客户端「配色」页那六个，名字、色值一一对应。
+   JS 把 document.documentElement.dataset.pal 设成下面的 id。 */
+:root[data-pal="mirror"]{        /* 镜面 */
+  --p-bg-top:#0c0d10;
+  --p-bg-bottom:#05060a;
+  --p-accent:#c9d3e0;
+  --p-accent2:#7e8ca3;
+  --p-glass-alpha:0.045;
+  --p-metal-1:#5a6472;
+  --p-metal-2:#edf2f8;
+  --p-metal-3:#808c9e;
+}
+:root[data-pal="aurora"]{        /* 极光 */
+  --p-bg-top:#0a0b14;
+  --p-bg-bottom:#060710;
+  --p-accent:#a78bfa;
+  --p-accent2:#22d3ee;
+  --p-glass-alpha:0.045;
+  --p-metal-1:#7c5cff;
+  --p-metal-2:#c4b5fd;
+  --p-metal-3:#22d3ee;
+}
+:root[data-pal="sakura"]{       /* 樱雾 */
+  --p-bg-top:#120b12;
+  --p-bg-bottom:#0a070c;
+  --p-accent:#f9a8d4;
+  --p-accent2:#fdba74;
+  --p-glass-alpha:0.05;
+  --p-metal-1:#b06a8e;
+  --p-metal-2:#ffd9ec;
+  --p-metal-3:#f4a7c3;
+}
+:root[data-pal="forest"]{       /* 森野 */
+  --p-bg-top:#08120e;
+  --p-bg-bottom:#050a08;
+  --p-accent:#6ee7b7;
+  --p-accent2:#a3e635;
+  --p-glass-alpha:0.045;
+  --p-metal-1:#2f7d5c;
+  --p-metal-2:#c7f9dc;
+  --p-metal-3:#7bc47f;
+}
+:root[data-pal="ember"]{        /* 琥珀 */
+  --p-bg-top:#120d07;
+  --p-bg-bottom:#0a0704;
+  --p-accent:#f5b04b;
+  --p-accent2:#f97316;
+  --p-glass-alpha:0.05;
+  --p-metal-1:#8a5a22;
+  --p-metal-2:#ffe0a3;
+  --p-metal-3:#e08b2e;
+}
+:root[data-pal="graphite"]{     /* 石墨 */
+  --p-bg-top:#0e0e11;
+  --p-bg-bottom:#08080a;
+  --p-accent:#94a3b8;
+  --p-accent2:#64748b;
+  --p-glass-alpha:0.04;
+  --p-metal-1:#3f4650;
+  --p-metal-2:#b9c2ce;
+  --p-metal-3:#6b7480;
 }
 
-/* ============ 总体色调方案（整站换肤，不是单个组件变色） ============ */
-[data-theme="abyss"]{           /* 深海：冷、暗、蓝青底 */
-  --bg:#05080f; --bg2:#08111c; --panel:#0d1620; --panel2:#12202e; --raise:#17293a;
-  --line:#1b2f42; --line2:#274259; --line3:#356b8c;
-  --text:#e6f2fb; --dim:#9db4c8; --dim2:#64809a;
-  --acc:#38bdf8; --acc2:#2dd4bf; --acc3:#818cf8;
-  --aur1:rgba(14,116,144,.34); --aur2:rgba(56,189,248,.20); --aur3:rgba(99,102,241,.18);
-  --bg-top:#061019; --bg-bottom:#03060b;
-}
-[data-theme="sakura"]{          /* 樱雾：粉紫、偏暖的深底 */
-  --bg:#0f0a12; --bg2:#170f1d; --panel:#1c1322; --panel2:#261a2e; --raise:#33213d;
-  --line:#3a2644; --line2:#513460; --line3:#7c4f8f;
-  --text:#fbeef7; --dim:#c9aabf; --dim2:#8f7188;
-  --acc:#f472b6; --acc2:#fda4af; --acc3:#a78bfa;
-  --aur1:rgba(219,39,119,.32); --aur2:rgba(251,113,133,.18); --aur3:rgba(167,139,250,.20);
-  --bg-top:#170e1c; --bg-bottom:#0b060e;
-}
-[data-theme="forest"]{          /* 森野：绿、青柠、深木底 */
-  --bg:#070d0a; --bg2:#0b1410; --panel:#101a14; --panel2:#15241b; --raise:#1c3024;
-  --line:#20362a; --line2:#2d4c39; --line3:#3f6d51;
-  --text:#e8f6ec; --dim:#a4c4ae; --dim2:#6d8d77;
-  --acc:#34d399; --acc2:#a3e635; --acc3:#22d3ee;
-  --aur1:rgba(5,150,105,.30); --aur2:rgba(163,230,53,.16); --aur3:rgba(34,211,238,.16);
-  --bg-top:#0a1410; --bg-bottom:#050a07;
-}
-[data-theme="ember"]{           /* 琥珀：暖橙、炭底，夜里看日志不刺眼 */
-  --bg:#0d0806; --bg2:#150d08; --panel:#1a1209; --panel2:#241a0f; --raise:#332312;
-  --line:#3a2a17; --line2:#523b20; --line3:#7d5a2f;
-  --text:#fdf2e3; --dim:#cbb094; --dim2:#95795f;
-  --acc:#f59e0b; --acc2:#fb7185; --acc3:#fbbf24;
-  --aur1:rgba(217,119,6,.30); --aur2:rgba(251,113,133,.16); --aur3:rgba(251,191,36,.18);
-  --bg-top:#170e08; --bg-bottom:#0a0604;
-}
-[data-theme="graphite"]{        /* 石墨：几乎无色相的灰，靠蓝点缀 */
-  --bg:#0a0a0c; --bg2:#101014; --panel:#15151a; --panel2:#1c1c23; --raise:#26262f;
-  --line:#26262f; --line2:#35353f; --line3:#4a4a57;
-  --text:#e9ecf2; --dim:#a3a8b5; --dim2:#71767f;
-  --acc:#94a3b8; --acc2:#38bdf8; --acc3:#e2e8f0;
-  --aur1:rgba(148,163,184,.16); --aur2:rgba(56,189,248,.13); --aur3:rgba(226,232,240,.10);
-  --bg-top:#0e0e12; --bg-bottom:#07070a;
+:root{
+  /* 全部派生自上面那组 --p-*（= mcauto/shared/theme.json = 客户端调色板）。
+     H5 以前另有一套靛蓝底 + 大圆角 + 极光层，和客户端不是一回事；这里统一：
+     底色用调色板的 bg，面板/边框用白色低透明度叠在底色上，圆角/间距照客户端 tok。 */
+  --bg:var(--p-bg-top); --bg2:var(--p-bg-bottom);
+  --panel:color-mix(in srgb,#fff 3%,var(--p-bg-top));
+  --panel2:color-mix(in srgb,#fff 5.5%,var(--p-bg-top));
+  --raise:color-mix(in srgb,#fff 8%,var(--p-bg-top));
+  --line:rgba(255,255,255,.07); --line2:rgba(255,255,255,.11); --line3:rgba(255,255,255,.2);
+  --text:#e9ebf1; --dim:#9ba1b0; --dim2:#6b7180;
+  --acc:var(--p-accent); --acc2:var(--p-accent2);
+  --acc3:color-mix(in srgb,var(--p-accent) 60%,var(--p-accent2));
+  --ok:#34d399; --warn:#f2b544; --bad:#f4737f; --gold:#fbbf24;
+  /* 圆角走客户端 tok::radius（6 / 8 / 12），间距走 tok::space（4 / 8 / 12 / 24） */
+  --radius:var(--p-radius-lg); --radius2:var(--p-radius-md);
+  --shadow:0 12px 32px rgba(0,0,0,.34);
+  --glass:linear-gradient(180deg,rgba(255,255,255,.05),rgba(255,255,255,.015));
+  --mono:ui-monospace,SFMono-Regular,"Cascadia Mono",Consolas,"Liberation Mono",monospace;
+  /* 客户端没有大片极光，只留一丝色相，靠叠层拉开层次 */
+  --aur1:color-mix(in srgb,var(--p-accent) 16%,transparent);
+  --aur2:color-mix(in srgb,var(--p-accent2) 9%,transparent);
+  --aur3:color-mix(in srgb,var(--p-accent) 6%,transparent);
+  --bg-top:var(--p-bg-top); --bg-bottom:var(--p-bg-bottom);
 }
 *{box-sizing:border-box}
 html,body{height:100%}
@@ -792,6 +841,257 @@ body.lite .perf{display:none}
   overflow-x:auto;padding-bottom:8px;scroll-snap-type:x proximity}
 .hscroll::-webkit-scrollbar{height:8px}
 .hscroll .pack{scroll-snap-align:start}
+
+/* ===== 统一层：把 H5 的变量指向原生客户端的配色 ===== */
+/* 放在 CSS 末尾，这样无论上面的主题怎么写，最终以客户端同源的 --p-* 为准。 */
+body{
+  --accent: var(--p-accent);
+  --accent2: var(--p-accent2);
+  --bg0: var(--p-bg-top);
+  --bg1: var(--p-bg-bottom);
+  --side-w: var(--p-sidebar-w);
+  --rail-w: var(--p-rail-w);
+  --content-pad: var(--p-content-pad);
+}
+/* 右侧刻度栏与左侧栏改用与客户端一致的收起宽度（22px 抓手） */
+body.side-off .side, body.rail-off .rail { width: var(--p-sidebar-strip); }
+
+/* ===== 客户端同款抽屉层 ===== */
+/* 主内容铺满；左右两条侧边改成"盖"上来的抽屉，22px 抓手常驻边缘。 */
+#app{position:relative;grid-template-columns:1fr !important}
+#app .side{position:absolute;left:0;top:0;bottom:0;width:var(--p-sidebar-w,268px);
+  transform:translateX(-100%);transition:transform .22s ease;z-index:41;
+  box-shadow:18px 0 40px rgba(0,0,0,.45)}
+#app.open-l .side{transform:none}
+#app .rail{position:absolute;right:0;top:0;bottom:0;transform:translateX(100%);
+  transition:transform .22s ease;z-index:41}
+#app.open-r .rail{transform:none}
+.edge{position:absolute;top:50%;transform:translateY(-50%);width:22px;height:56px;
+  display:grid;place-items:center;color:rgba(255,255,255,.88);font-size:22px;font-weight:700;
+  background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.16);border-radius:11px;
+  cursor:pointer;z-index:42;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px)}
+.edge:hover{background:rgba(255,255,255,.18)}
+.edge-l{left:0}
+.edge-r{right:0}
+#app.open-l .edge-l,#app.open-r .edge-r{opacity:0;pointer-events:none}
+
+/* ================================================================
+   与原生客户端对齐的最后一层
+   客户端是 Rune 写的：13px 正文、236px 侧栏、12px 圆角、1px 白色 7%
+   描边的卡片、带小圆点的卡片标题、28px 高的胶囊按钮。网页这边一律
+   照这套尺寸走，不再另起一套"网页感"的排版。
+   ================================================================ */
+body{font-size:13.5px}
+#app{grid-template-columns:var(--p-sidebar-w) 1fr}
+.side{padding:14px 12px;gap:10px}
+.brand{padding:2px 4px 6px}
+.brand h1{font-size:14.5px;letter-spacing:.2px}
+.brand small{font-size:10.5px}
+.topbar{min-height:58px;padding:10px var(--p-content-pad)}
+.topbar .title{font-size:15.5px;font-weight:640}
+.body{padding:14px var(--p-content-pad) 26px}
+.card{padding:14px 16px}
+.card h3{
+  text-transform:none;letter-spacing:0;font-size:13px;font-weight:620;color:var(--text);
+  gap:7px;margin:0 0 11px;
+}
+.card h3::before{
+  content:'';width:6px;height:6px;border-radius:50%;background:var(--acc);flex:none;
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 13%,transparent);
+}
+.card h3 .hint{font-size:11.5px}
+.btn{
+  padding:6px 12px;border-radius:10px;font-size:12.5px;font-weight:560;
+  background:var(--panel2);border-color:var(--line2);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.05);
+}
+.btn:hover{background:var(--raise);border-color:var(--line3)}
+.btn.primary{
+  background:color-mix(in srgb,var(--acc) 16%,transparent);
+  border-color:color-mix(in srgb,var(--acc) 42%,transparent);
+  color:var(--acc);font-weight:600;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.10);
+}
+.btn.primary:hover{background:color-mix(in srgb,var(--acc) 24%,transparent);filter:none;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.14)}
+.btn.sm{padding:4px 9px;border-radius:8px;font-size:12px}
+.btn.xs{padding:2px 7px;border-radius:6px;font-size:11px}
+.stat{border-radius:var(--radius)}
+.stat .val{font-size:21px}
+.term{background:color-mix(in srgb,#000 32%,var(--p-bg-bottom))}
+.inst{--c:var(--acc)}
+.inst:hover{background:var(--panel2)}
+.inst.active{background:color-mix(in srgb,var(--acc) 10%,transparent)}
+.ring:before{background:var(--p-bg-bottom)}
+.pill{border-radius:999px}
+.tab.active{text-shadow:none;border-bottom-color:var(--acc);color:var(--acc)}
+input:not([type=checkbox]):not([type=radio]),select,textarea{
+  padding:7px 10px;border-radius:9px;font-size:13px;
+}
+/* 弹层/抽屉也换成客户端的玻璃质感，而不是纯黑面板 */
+.modal,.sheet{background:color-mix(in srgb,var(--p-bg-top) 92%,#fff);border:1px solid var(--line2);border-radius:var(--radius)}
+
+/* ---- 首页从"官网落地页"改成客户端那样的仪表盘 ----
+   客户端首页是「一排指标 + 服务器卡 + 快捷入口」，没有大标题、没有极光球、
+   没有滚动缩放。这里把网页首屏对齐过去，顺便把 .glass 收成和 .card 一样的
+   描边卡片（20px 圆角 + 大面积投影是网页感的来源）。 */
+.glass{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  box-shadow:none;padding:14px 16px;backdrop-filter:none}
+.orb{opacity:.26}
+.hero{min-height:auto;padding:0}
+.hwrap{max-width:1400px;padding:14px var(--p-content-pad) 28px}
+.h2row{margin:16px 0 10px;align-items:center}
+.h2row h3{font-size:15px;letter-spacing:0}
+.h2row small{font-size:11.5px}
+.tiles{grid-template-columns:repeat(auto-fit,minmax(212px,1fr));gap:10px}
+.tile .ic{width:30px;height:30px;border-radius:8px;font-size:15px;background:var(--panel2);border:1px solid var(--line2)}
+.tile .tn{font-size:12.5px;margin-top:8px}
+.tile .td{font-size:11px;margin-top:3px}
+.tile:hover{border-color:var(--line3);box-shadow:none}
+.srvcard .s-ico{width:34px;height:34px;border-radius:9px}
+.srvcard .s-nm{font-size:13.5px}
+.srvcard .s-row{margin-top:10px}
+.srvcard .s-kv b{font-size:13.5px}
+.readbar{height:5px;margin-top:9px}
+.hfoot{text-align:left;padding:14px 2px 6px}
+.home{display:grid;gap:12px}
+.homestat{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(196px,1fr))}
+.homestat .hv{font-size:19px;font-weight:650;font-variant-numeric:tabular-nums}
+
+/* ---- 宽屏：左右两条侧栏改成常驻列，和客户端一模一样 ----
+   H5 原来把两边都做成"盖上来"的抽屉（22px 抓手常驻边缘），手机上是合理的，
+   但在 1440 宽的桌面上等于默认看不见服务器列表，和客户端的 236px + 134px 完全对不上。 */
+@media (min-width:1000px){
+  #app{grid-template-columns:var(--p-sidebar-w) minmax(0,1fr) var(--p-rail-w) !important}
+  #app .side{position:static;transform:none;width:auto;box-shadow:none;border-right:1px solid var(--line)}
+  #app .rail{position:static;transform:none;width:auto;display:flex;border-radius:0;border:0;
+    border-left:1px solid var(--line);background:color-mix(in srgb,var(--p-bg-top) 86%,#fff);
+    box-shadow:none;backdrop-filter:none;max-height:none;padding:10px 6px;overflow-y:auto}
+  #app .rail::before,#app .rail .rk{display:none}
+  #app .rail .r{padding:6px 8px;border-radius:8px}
+  #app .rail .r:hover{transform:none;background:var(--panel2)}
+  #app .rail .r.on{transform:none;background:color-mix(in srgb,var(--acc) 15%,transparent);
+    color:var(--acc);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--acc) 32%,transparent)}
+  .edge-l,.edge-r{display:none}
+  .body{padding-right:var(--p-content-pad)}
+  .tabs{display:none}
+}
+
+/* 服务器卡不再往外吐彩色光斑：客户端是描边卡片，靠 1px 边和色点区分 */
+.srvcard .glow{display:none}
+.srvcard:hover{border-color:var(--line3);box-shadow:none}
+.h2row h3{display:flex;align-items:center;gap:7px}
+.h2row h3::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--acc);flex:none;
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 13%,transparent)}
+
+/* ===== 右栏：垂直居中 + 悬停才放大，平时只留图标 ===== */
+@media (min-width:1000px){
+  #app .rail{justify-content:center;align-items:center;gap:2px;padding:0 12px;overflow:visible}
+  #app .rail .sep{width:24px;margin:8px 0}
+  #app .rail .r{position:relative;width:38px;height:34px;margin:0 auto;display:flex;align-items:center;
+    justify-content:center;padding:0;background:transparent;
+    transition:transform .26s cubic-bezier(.22,.9,.24,1),background .18s,color .18s}
+  #app .rail .r .lb{display:none}
+  #app .rail .r .ic{font-size:15px;width:20px;text-align:center;opacity:.5;transition:opacity .18s}
+  #app .rail .r:hover{transform:scale(1.14);background:transparent;color:var(--text)}
+  #app .rail .r:hover .ic{opacity:1}
+  #app .rail .r.on{transform:none;background:color-mix(in srgb,var(--acc) 14%,transparent);
+    box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--acc) 28%,transparent);color:var(--acc)}
+  #app .rail .r.on .ic{opacity:1}
+  /* 悬停时从右往左浮出标签，不改动布局 */
+  #app .rail .r::after{content:attr(data-l);position:absolute;right:calc(100% + 10px);
+    padding:4px 9px;border-radius:8px;font-size:11.5px;font-weight:550;letter-spacing:0;
+    color:var(--text);background:color-mix(in srgb,var(--p-bg-top) 88%,#fff);
+    border:1px solid var(--line2);box-shadow:0 8px 24px rgba(0,0,0,.45);
+    white-space:nowrap;opacity:0;transform:translateX(6px) scale(.94);
+    pointer-events:none;transition:opacity .18s,transform .22s cubic-bezier(.22,.9,.24,1);z-index:8}
+  #app .rail .r:hover::after{opacity:1;transform:none}
+}
+
+/* ===== 苹果式排版细节：字距更紧、层级更大、留白更多 ===== */
+body{letter-spacing:-.01em}
+h1,h2,h3,h4,.h1,.h2,.h2row h3{letter-spacing:-.022em}
+.brand b{letter-spacing:-.02em}
+.homestat b{letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.srvcard .nm b{letter-spacing:-.015em}
+.btn,.chip{letter-spacing:0}
+.card{padding:18px 18px 16px}
+.h2{padding:6px 0 12px}
+
+/* ===== 滚动驱动：进视口时轻微放大+上浮（Chromium 的 view() 时间线） ===== */
+.reveal{opacity:1}
+@supports (animation-timeline: view()){
+  .reveal{
+    animation: reveal-in linear both;
+    animation-timeline: view();
+    animation-range: entry 24% cover 22%;
+  }
+  @keyframes reveal-in{
+    from{opacity:.94;transform:translateY(10px) scale(.978)}
+    to{opacity:1;transform:none}
+  }
+  /* 页面顶部那块随滚动轻微放大后淡出，模仿苹果产品页 */
+  .homestat{animation: zoom-out linear both;animation-timeline: view();animation-range: exit 0% exit 70%}
+  @keyframes zoom-out{to{opacity:.55;transform:scale(.97)}}
+}
+@media (prefers-reduced-motion: reduce){
+  .reveal,.homestat{animation:none!important}
+}
+
+/* --- 右栏：居中、平时只有图标，悬停才放大并浮出文字 --- */
+#app .rail{justify-content:center;align-items:center;gap:2px;padding:0 12px;overflow:visible}
+#app .rail .r{
+  width:38px;height:34px;margin:0 auto;border-radius:10px;
+  transition:transform .34s cubic-bezier(.22,.61,.36,1),background .22s ease,
+             color .22s ease,box-shadow .34s ease;
+}
+#app .rail .r .lb{display:none}
+#app .rail .r:hover{
+  transform:scale(1.18);
+  background:color-mix(in srgb,var(--acc) 12%,transparent);
+  color:var(--text);
+  box-shadow:0 10px 26px rgba(0,0,0,.46);
+}
+#app .rail .r::after{
+  content:attr(data-l);position:absolute;right:calc(100% + 12px);top:50%;
+  transform:translate(6px,-50%) scale(.96);transform-origin:100% 50%;
+  font-size:12px;line-height:1;letter-spacing:-.01em;white-space:nowrap;
+  padding:7px 11px;border-radius:9px;
+  background:rgba(22,24,30,.94);border:1px solid var(--line2);color:var(--text);
+  box-shadow:0 12px 34px rgba(0,0,0,.5);backdrop-filter:blur(14px);
+  opacity:0;pointer-events:none;transition:opacity .2s ease,transform .26s cubic-bezier(.22,.61,.36,1);
+}
+#app .rail .r:hover::after,#app .rail .r:focus-visible::after{opacity:1;transform:translate(0,-50%) scale(1)}
+
+/* --- 滚动进入视口时轻微放大上浮 --- */
+@supports (animation-timeline: view()){
+  .reveal{
+    animation:reveal-in linear both;
+    animation-timeline:view();
+    animation-range:entry 18% cover 20%;
+  }
+  @keyframes reveal-in{
+    from{transform:translateY(12px) scale(.945)}
+    to{opacity:1;transform:translateY(0) scale(1)}
+  }
+  .homestat{
+    animation:stat-out linear both;
+    animation-timeline:view();
+    animation-range:exit 0% exit 72%;
+  }
+  @keyframes stat-out{
+    to{transform:scale(.96)}
+  }
+  .subhead{
+    animation:head-in linear both;
+    animation-timeline:view();
+    animation-range:entry 6% cover 14%;
+  }
+  @keyframes head-in{
+    from{opacity:.55;transform:translateX(-6px)}
+    to{opacity:1;transform:translateX(0)}
+  }
+}
 """
 
 HTML = r"""
