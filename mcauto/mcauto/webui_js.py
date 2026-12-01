@@ -37,7 +37,20 @@ const S = {
 async function api(path, opt = {}) {
   const init = { headers: { ...HDR, ...(opt.body ? { 'content-type': 'application/json' } : {}) }, ...opt };
   if (init.body && typeof init.body !== 'string') init.body = JSON.stringify(init.body);
-  const r = await fetch('/api' + path, init);
+  // 没有超时的话，网络一卡界面就永远转圈，看起来像"点了没反应"
+  const ms = opt.timeout || 30000;
+  const ac = new AbortController();
+  const tid = setTimeout(() => ac.abort(), ms);
+  let r;
+  try {
+    r = await fetch('/api' + path, { ...init, signal: ac.signal });
+  } catch (e) {
+    clearTimeout(tid);
+    throw new Error(e && e.name === 'AbortError'
+      ? '请求超时：' + Math.round(ms / 1000) + ' 秒没有响应（可能是连不上 Modrinth）'
+      : '网络错误：' + (e && e.message ? e.message : e));
+  }
+  clearTimeout(tid);
   const txt = await r.text();
   let data = null;
   try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = { detail: txt }; }
@@ -1577,7 +1590,7 @@ async function pkUpload() {
     const uid = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
     const res = await fetch('/api/upload/' + uid, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': file.name },
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name) },
       body: file,
     });
     if (!res.ok) throw new Error('上传失败：HTTP ' + res.status);
