@@ -347,6 +347,7 @@ def install_vanilla_server(
     port: int | None = None,
     accept_eula: bool | None = None,
     install_java: bool = True,
+    loader_version: str = "",
     log: Callable[[str], None] = print,
 ) -> Instance:
     """非整合包：直接装 Paper/Purpur/原版。"""
@@ -365,7 +366,7 @@ def install_vanilla_server(
 
     log(f"[2/3] 安装 {kind} {mc_version} …")
     launcher = loaders.install_loader(
-        kind, dest, mc_version, None, java=java_exe, log=log
+        kind, dest, mc_version, loader_version or None, java=java_exe, log=log
     )
 
     meta = InstanceMeta(
@@ -399,3 +400,128 @@ def install_vanilla_server(
     log(f"[3/3] 完成: {dest}")
     log(f"  mcauto start {server_name} --accept-eula")
     return instance
+
+def install_from_pack(
+    settings: Settings,
+    archive: Path,
+    *,
+    name: str | None = None,
+    memory: str | None = None,
+    port: int | None = None,
+    with_worlds: bool = False,
+    convert: bool = True,
+    minecraft: str | None = None,
+    loader: str | None = None,
+    accept_eula: bool | None = None,
+    install_java: bool = True,
+    log: Callable[[str], None] = print,
+) -> tuple[Instance, dict]:
+    """从一个**上传的压缩包**装服务器。
+
+    `convert=True` 时按「客户端整合包」处理：识别加载器/版本、剔除客户端专用 mod、
+    把 config/kubejs/scripts/存档 搬进来；`convert=False` 时按「服务端包」处理：
+    整包铺开，只补 EULA 与端口。
+    """
+    from . import convert as convert_mod
+
+    settings.ensure()
+    work = settings.data_dir / "uploads" / (archive.stem + "-unpacked")
+    if work.exists():
+        shutil.rmtree(work, ignore_errors=True)
+    log(f"[1/5] 解压 {archive.name} ...")
+    root = convert_mod.extract(archive, work)
+
+    plan = convert_mod.inspect(root)
+    plan.minecraft = (minecraft or plan.minecraft or "").strip() or None
+    plan.loader = (loader or plan.loader or "").strip().lower() or None
+    log(f"      识别：{plan.kind} · {plan.loader or '-'} · MC {plan.minecraft or '-'}")
+    plan.warnings = [w for w in plan.warnings if not (minecraft and w.startswith("没认出 MC"))
+                     and not (loader and w.startswith("没认出 mod"))]
+    if plan.client_mods:
+        log(f"      客户端专用 mod {len(plan.client_mods)} 个会被剔除")
+    for warn in plan.warnings:
+        log(f"      ! {warn}")
+
+    plan.minecraft = (minecraft or plan.minecraft or "").strip() or None
+    plan.loader = (loader or plan.loader or "").strip().lower() or None
+    if not plan.minecraft:
+        raise ValueError("没认出 MC 版本，请在创建时手填（例如 1.21.1）")
+
+    kind = (plan.loader or "paper").lower()
+    if kind in ("quilt", ""):
+        kind = "fabric" if plan.server_mods else "paper"
+    if kind not in ("fabric", "forge", "neoforge", "paper", "purpur", "vanilla"):
+        kind = "paper"
+
+    log(f"[2/5] 装服务端 {kind} {plan.minecraft} ...")
+    lv = (plan.loader_version or "").strip()
+    if kind in ("forge", "neoforge") and (not lv or lv == plan.minecraft):
+        for cand in (root / "libraries/net/neoforged/neoforge",
+                     root / "libraries/net/minecraftforge/forge"):
+            if cand.is_dir():
+                vers = sorted((p.name for p in cand.iterdir() if p.is_dir()), reverse=True)
+                if vers:
+                    lv = vers[0]
+                    break
+    if kind in ("forge", "neoforge") and not lv:
+        raise ValueError(
+            f"这是 {kind} 服务端包，但包里的 libraries/ 没带 {kind} 版本号；"
+            "请把版本填在创建页的「加载器版本」里（例如 21.1.80）"
+        )
+    inst = install_vanilla_server(
+        settings, plan.minecraft, kind=kind, name=name, memory=memory,
+        port=port, accept_eula=accept_eula, install_java=install_java,
+        loader_version=lv, log=log,
+    )
+
+    log("[3/5] 铺文件 ...")
+    if convert:
+        stats = convert_mod.apply_plan(root, inst.path, plan, with_worlds=with_worlds)
+    else:
+        stats = _copy_pack_all(root, inst.path)
+    log(f"      mod {stats.get('mods', 0)} 个，目录 {len(stats.get('dirs') or {})} 个")
+
+    log("[4/5] 写元数据 ...")
+    meta = inst.meta
+    meta.pack_title = f"{plan.kind}: {(name or archive.stem)}"
+    meta.pack_version_number = plan.loader_version or plan.minecraft
+    meta.minecraft = plan.minecraft
+    meta.launcher = dict(meta.launcher or {})
+    meta.launcher.setdefault("notes", [])
+    meta.launcher["notes"] = list(meta.launcher["notes"]) + plan.notes + [f"由 {archive.name} 转出"]
+    report = plan.as_dict()
+    report["applied"] = stats
+    report["instance"] = getattr(inst.meta, "name", None) or inst.path.name
+    (inst.path / "mcauto-convert.json").write_text(
+        __import__("json").dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    inst.save()
+
+    log("[5/5] 完成：" + str(inst.path))
+    return inst, report
+
+
+def _copy_pack_all(root: Path, dest: Path) -> dict:
+    """服务端包：整包铺开，一个目录都不丢。
+
+    整合包经常把自定义内容放在 `kubejs/`、`tacz/`、`trees/`、`runtime/` 这类不认识的目录里，
+    以前按白名单跳过会直接把服务端弄坏，现在只跳过纯客户端缓存（logs / crash-reports）。
+    """
+    skip = {"logs", "crash-reports", "screenshots"}
+    mods = 0
+    dirs: dict[str, int] = {}
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root)
+        if rel.parts and rel.parts[0].lower() in skip:
+            continue
+        target = dest / rel
+        if target.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        if rel.parts and rel.parts[0].lower() == "mods":
+            mods += 1
+        dirs[str(rel.parts[0]) if rel.parts else ""] = dirs.get(str(rel.parts[0]) if rel.parts else "", 0) + 1
+    return {"mods": mods, "dirs": dirs}
