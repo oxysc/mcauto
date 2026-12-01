@@ -22,6 +22,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -38,7 +39,13 @@ from . import update as update_mod
 from .webui import CSS, HTML
 from .webui_js import JS
 from .config import Settings, docs_mode, load_settings, save_settings
-from .installer import install_modpack, install_vanilla_server, update_instance
+from .manager import random_password
+from .installer import (
+    install_from_pack,
+    install_modpack,
+    install_vanilla_server,
+    update_instance,
+)
 from .java import list_java
 from .manager import (
     Instance,
@@ -463,6 +470,10 @@ def create_app(
         # 前端据此决定"静态模式下要不要跳过公网探测"：文档模式的 IP 是本地假值，探测不花钱
         data["docs"] = docs_mode()
         data["python"] = platform.python_version()
+        # 前端要按平台给"堆内存能填多大"的建议：Windows 上驱动/内核态占用大，
+        # Linux 上页缓存是可回收的，把物理内存几乎全给 JVM 是常规做法。
+        data["platform"] = sys.platform
+        data["is_windows"] = os.name == "nt"
         try:
             usage = shutil.disk_usage(settings.data_dir)
             data["disk"] = {
@@ -1439,6 +1450,191 @@ def create_app(
 
     def _spawn_existing(task_id: str, body: Callable[[str], None]) -> None:
         _run_task(task_id, body)
+
+    # ------------------------------------------------ 上传服务包 / 客户端转服务端
+
+    def _uploads() -> Path:
+        d = settings.data_dir / "uploads"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _free_server_port(want: int | None = None) -> tuple[int, int]:
+        """给新实例挑一对端口：服务端 + RCON。
+
+        先看传进来的；被占（或者和已有实例撞）就沿 25565 往上找，间隔 10 留着给 RCON。
+        """
+        used: set[int] = set()
+        for inst in list_instances(settings):
+            used.add(int(inst.meta.port))
+            used.add(int(inst.meta.rcon_port))
+        start = int(want) if want else int(settings.server_port or 25565)
+        for offset in range(0, 400):
+            port = start + offset
+            if port > 65535:
+                break
+            if port in used:
+                continue
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    sock.bind(("0.0.0.0", port))
+                except OSError:
+                    continue
+            rcon = port + 10 if port + 10 < 65535 else port - 10
+            if rcon in used:
+                continue
+            return port, rcon
+        raise HTTPException(status_code=409, detail="没有空闲端口了")
+
+    @app.post("/api/ports/free")
+    def api_ports_free(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        want = (body or {}).get("port")
+        port, rcon = _free_server_port(int(want) if want else None)
+        return {"port": port, "rcon_port": rcon}
+
+    @app.post("/api/upload/{uid}")
+    async def api_upload(uid: str, request: Request) -> dict[str, Any]:
+        """原始字节流直传：不分片、不用 multipart（离线包里没有 python-multipart）。"""
+        if not uid.replace("-", "").isalnum():
+            raise HTTPException(status_code=400, detail="upload id 不合法")
+        suffix = ".zip"
+        # 文件名可能是中文：浏览器只允许 header 里放 ISO-8859-1，所以前端用 encodeURIComponent
+        # 编过再发，这里解回来。纯 ASCII 名字 unquote 之后不变。
+        from urllib.parse import unquote
+
+        raw_name = unquote(request.headers.get("x-filename") or "pack.zip")
+        for cand in (".mrpack", ".zip"):
+            if raw_name.lower().endswith(cand):
+                suffix = cand
+                break
+        dest = _uploads() / (uid + suffix)
+        (dest.with_suffix(".name")).write_text(raw_name, encoding="utf-8")
+        size = 0
+        with dest.open("wb") as fh:
+            async for chunk in request.stream():
+                if chunk:
+                    fh.write(chunk)
+                    size += len(chunk)
+        if size == 0:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="上传是空的")
+        return {"ok": True, "upload": uid, "name": raw_name, "bytes": size, "file": dest.name}
+
+    def _upload_path(uid: str) -> Path:
+        if not uid.replace("-", "").isalnum():
+            raise HTTPException(status_code=400, detail="upload id 不合法")
+        for suffix in (".mrpack", ".zip"):
+            cand = _uploads() / (uid + suffix)
+            if cand.is_file():
+                return cand
+        raise HTTPException(status_code=404, detail="这个上传包已经不在了")
+
+    @app.post("/api/pack/inspect")
+    def api_pack_inspect(body: dict[str, Any]) -> dict[str, Any]:
+        uid = str(body.get("upload") or "").strip()
+        if not uid:
+            raise HTTPException(status_code=400, detail="缺少 upload")
+        from . import convert as convert_mod
+
+        archive = _upload_path(uid)
+        work = _uploads() / (uid + "-peek")
+        if work.exists():
+            shutil.rmtree(work, ignore_errors=True)
+        root = convert_mod.extract(archive, work)
+        plan = convert_mod.inspect(root)
+        data = plan.as_dict()
+        data["upload"] = uid
+        data["file"] = archive.name
+        data["bytes"] = archive.stat().st_size
+        data["ports"] = dict(zip(("port", "rcon_port"), _free_server_port(None)))
+        return data
+
+    @app.post("/api/pack/convert-path")
+    def api_pack_convert_path(body: dict[str, Any]) -> dict[str, Any]:
+        """按**本机路径**转换：客户端（Rune）用系统文件框选好包之后走这条。
+
+        面板本来就跑在同一台机器上，所以本地路径比"客户端自己上传一遍"更省事。
+        """
+        raw = str(body.get("path") or "").strip().strip('"')
+        if not raw:
+            raise HTTPException(status_code=400, detail="缺少 path")
+        archive = Path(raw).expanduser()
+        if not archive.is_file():
+            raise HTTPException(status_code=400, detail=f"找不到文件：{archive}")
+        if archive.suffix.lower() not in {".zip", ".mrpack"}:
+            raise HTTPException(status_code=400, detail="只支持 .zip / .mrpack")
+
+        name = str(body.get("name") or archive.stem)
+        memory = str(body.get("memory") or settings.memory)
+        port, rcon = _free_server_port(int(body["port"]) if body.get("port") else None)
+        convert = bool(body.get("convert", True))
+        with_worlds = bool(body.get("with_worlds", False))
+        mc = str(body.get("mc") or "").strip() or None
+        loader = str(body.get("loader") or "").strip() or None
+        label = ("转换客户端包 " if convert else "安装服务包 ") + name
+
+        def body_fn(task_id: str) -> None:
+            instance, report = install_from_pack(
+                settings,
+                archive,
+                name=name,
+                memory=memory,
+                port=port,
+                with_worlds=with_worlds,
+                convert=convert,
+                minecraft=mc,
+                loader=loader,
+                accept_eula=True,
+                log=lambda m: tasks.log(task_id, m),
+            )
+            instance.meta.rcon_port = rcon
+            instance.meta.rcon_password = random_password()
+            instance.save()
+            tasks.log(task_id, "")
+            tasks.log(task_id, "完成：" + report.get("kind", "") + " → " + instance.meta.name)
+            tasks.log(task_id, f"端口 {port}（RCON {rcon}）")
+
+        return _spawn("convert" if convert else "pack", label, body_fn)
+
+    @app.post("/api/pack/convert")
+    def api_pack_convert(body: dict[str, Any]) -> dict[str, Any]:
+        uid = str(body.get("upload") or "").strip()
+        if not uid:
+            raise HTTPException(status_code=400, detail="缺少 upload")
+        from . import convert as convert_mod
+
+        archive = _upload_path(uid)
+        side = archive.with_suffix(".name")
+        pretty = side.read_text(encoding="utf-8").strip() if side.is_file() else archive.stem
+        name = str(body.get("name") or (pretty.rsplit(".", 1)[0] or archive.stem))
+        memory = str(body.get("memory") or settings.memory)
+        with_worlds = bool(body.get("with_worlds", False))
+        convert = bool(body.get("convert", True))
+        port, rcon = _free_server_port(int(body["port"]) if body.get("port") else None)
+        label = ("转换客户端包 " if convert else "安装服务包 ") + name
+
+        def body_fn(task_id: str) -> None:
+            instance, report = install_from_pack(
+                settings,
+                archive,
+                name=name,
+                memory=memory,
+                port=port,
+                with_worlds=with_worlds,
+                convert=convert,
+                minecraft=str(body.get("mc") or "").strip() or None,
+                loader=str(body.get("loader") or "").strip() or None,
+                accept_eula=True,
+                log=lambda m: tasks.log(task_id, m),
+            )
+            instance.meta.rcon_port = rcon
+            instance.meta.rcon_password = random_password()
+            instance.save()
+            tasks.log(task_id, "")
+            tasks.log(task_id, "完成：" + report.get("kind", "") + " → " + instance.meta.name)
+            tasks.log(task_id, f"端口 {port}（RCON {rcon}）")
+
+        return _spawn("convert" if convert else "pack", label, body_fn)
 
     @app.post("/api/install")
     def api_install(body: dict[str, Any]) -> dict[str, Any]:
