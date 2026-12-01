@@ -1,3 +1,25 @@
+## v1.22.5 — 上传压缩包转服务端
+
+### 上传压缩包 / 客户端包，转成服务端（实验性）
+
+- 新增 `mcauto/convert.py`：解压后按 jar 内元数据（`fabric.mod.json` 的 `environment`、
+  `META-INF/mods.toml` 的 `clientSideOnly`）与目录约定做静态识别——
+  `mods/**` 递归（含 `mods/1.21/` 这种分子目录）、
+  `config / kubejs / scripts / datapacks / customnpcs / openloader` 等关联目录保留、
+  `resourcepacks / shaderpacks / screenshots` 丢弃、`saves/*` 识别为存档。
+  打包器的 `overrides | client-overrides | server-overrides | objects | files` 先摊平再分类。
+- 新增接口：`POST /api/upload/{uid}`（原始字节流，不用 multipart）、
+  `POST /api/pack/inspect`、`POST /api/pack/convert`、
+  `POST /api/pack/convert-path`（客户端本地路径用）、`POST /api/ports/free`。
+- 端口：`_free_server_port()` 跳过已占用实例、实测 bind、RCON 默认 +10；
+  四种安装方式（整合包 / 纯净端 / 服务包 / 转换）统一走它。
+- 网页版：新建服务器向导新增「上传压缩包 · 实验性」，第二步给出识别结果
+  （保留与剔除的 mod、保留与丢弃的目录、存档数）以及内存/端口输入。
+- 客户端：开服覆盖层新增「上传整合包转服务端」区块——实验性标记、路径输入、
+  「浏览…」调系统文件框、「转换」发 `/api/pack/convert-path`。
+- 修 `web.py` 里 `random_password` 未导入（转换完成后写 RCON 密码会抛异常、任务标红），
+  以及上传包实例名退化成 uuid 的问题。
+
 ## v1.22.4 — 界面重做、多连接下载、Linux 单文件终于能用了
 
 这一版三件事：网页版界面按原生客户端的设计语言重做；下载改成多连接；Linux 单文件的
