@@ -1,3 +1,15 @@
+## v1.22.8 — 服务端包整包保留，认得出 neoforge
+
+**不再丢目录。** 以前转换/安装按白名单判定，`tacz/`、`trees/`、`runtime/`、`.pg-native/` 这类不认识的目录算作「丢弃」，
+而整合包的自定义内容恰恰常在这些目录里。现在只跳过 `logs/`、`crash-reports/`、`screenshots/`，其余原样铺开。
+
+**认得出 neoforge / forge 服务端包。** 这类包没有 `modrinth.index.json`，版本信息藏在
+`libraries/net/neoforged/...`、根目录的 `neoforge-1.21.1.jar`、`libraries/net/minecraft/server/1.21.1/` 里。
+现在从这些位置读 loader 与 MC 版本，识别不出才让人手填。
+
+同构目录实测：`server-pack · neoforge 1.21.1 · MC 1.21.1`，保留
+`.pg-native config datapacks kubejs libraries runtime tacz trees`，只丢 `logs`。
+
 ## v1.22.7 — 上传压缩包修中文文件名；服务端包不再要求先认出版本
 
 上传一个叫 `测试 中文包.zip` 的整合包，页面直接抛：
