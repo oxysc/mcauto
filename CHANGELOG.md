@@ -1,3 +1,20 @@
+## v1.22.7 — 上传压缩包修中文文件名；服务端包不再要求先认出版本
+
+上传一个叫 `测试 中文包.zip` 的整合包，页面直接抛：
+
+```
+Failed to execute 'fetch' on 'Window': Failed to read the 'headers' property
+from 'RequestInit': String contains non ISO-8859-1 code point.
+```
+
+HTTP 头的值只能是 Latin-1，而我把文件名原样塞进了自定义头 `X-Filename`。现在前端
+`encodeURIComponent(file.name)`、后端 `unquote(...)`，中文名照常上传。
+
+- 服务端包识别不出 MC 版本时不再直接失败，确认页会让人手填版本与加载器
+- 新建服务器向导的上传拆成两条：`上传服务端包`（直接铺开安装）与
+  `上传客户端包转服务端`（实验性），客户端开服弹层同步拆成 `装服务端包` / `转服务端`
+- 上传完成后显示识别结果：类型、mod 数、保留目录、丢弃目录、存档
+
 ## v1.22.5 — 上传压缩包转服务端
 
 ### 上传压缩包 / 客户端包，转成服务端（实验性）
