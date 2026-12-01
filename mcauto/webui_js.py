@@ -37,7 +37,20 @@ const S = {
 async function api(path, opt = {}) {
   const init = { headers: { ...HDR, ...(opt.body ? { 'content-type': 'application/json' } : {}) }, ...opt };
   if (init.body && typeof init.body !== 'string') init.body = JSON.stringify(init.body);
-  const r = await fetch('/api' + path, init);
+  // 没有超时的话，网络一卡界面就永远转圈，看起来像"点了没反应"
+  const ms = opt.timeout || 30000;
+  const ac = new AbortController();
+  const tid = setTimeout(() => ac.abort(), ms);
+  let r;
+  try {
+    r = await fetch('/api' + path, { ...init, signal: ac.signal });
+  } catch (e) {
+    clearTimeout(tid);
+    throw new Error(e && e.name === 'AbortError'
+      ? '请求超时：' + Math.round(ms / 1000) + ' 秒没有响应（可能是连不上 Modrinth）'
+      : '网络错误：' + (e && e.message ? e.message : e));
+  }
+  clearTimeout(tid);
   const txt = await r.text();
   let data = null;
   try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = { detail: txt }; }
@@ -222,13 +235,13 @@ function paintRail() {
   const el = $('#rail');
   if (!el) return;
   const items = RAIL_DEFS.map(([k, ic, lb, c]) =>
-    `<button class="r ${S.tab === k ? 'on' : ''}" style="--c:${c}" title="${lb}" onclick="switchTab('${k}')">
+    `<button class="r ${S.tab === k ? 'on' : ''}" style="--c:${c}" data-l="${lb}" title="${lb}" onclick="switchTab('${k}')">
        <span class="ic">${ic}</span><span class="lb">${lb}</span>
      </button>`).join('');
   // 分隔线下面放全局开关：主题（整站换肤）——它不属于任何一台服务器
   el.innerHTML = '<div class="rk" id="railrk"></div>' + items +
     '<div class="sep"></div>' +
-    `<button class="r" style="--c:var(--acc2)" title="切换总体配色" onclick="openTheme()">
+    `<button class="r" style="--c:var(--acc2)" data-l="配色" title="切换总体配色" onclick="openTheme()">
        <span class="ic">◑</span><span class="lb">配色</span>
      </button>`;
   requestAnimationFrame(moveRailKey);
@@ -249,14 +262,18 @@ function moveRailKey() {
 
 /* 左侧服务器列表收起/展开：状态记在 localStorage，刷新后保持 */
 function toggleSide(force) {
-  const app = $('#app');
-  if (!app) return;
-  const slim = force === undefined ? !app.classList.contains('slim') : !!force;
-  app.classList.toggle('slim', slim);
-  try { localStorage.setItem('mc-side', slim ? 'slim' : 'full'); } catch (e) { /* 隐私模式忽略 */ }
-  const b = $('#collapseBtn');
-  if (b) { b.textContent = slim ? '⟩' : '⟨'; b.title = slim ? '展开服务器列表' : '收起服务器列表'; }
-  requestAnimationFrame(moveRailKey);
+  // 覆盖式抽屉：收起只是把整条滑出去，主内容宽度不变（和桌面版一致）
+  const app = document.getElementById('app');
+  const on = typeof force === 'boolean' ? force : !app.classList.contains('sidelo');
+  app.classList.toggle('sidelo', on);
+  try { localStorage.setItem('mc-side-collapsed', on ? '1' : '0'); } catch (e) {}
+}
+
+function toggleRail(force) {
+  const app = document.getElementById('app');
+  const on = typeof force === 'boolean' ? force : !app.classList.contains('raillo');
+  app.classList.toggle('raillo', on);
+  try { localStorage.setItem('mc-rail-collapsed', on ? '1' : '0'); } catch (e) {}
 }
 
 function initSide() {
@@ -282,7 +299,15 @@ function renderTop() {
       sys.mem_total_mb ? `<span>· 内存 ${hbytes(sys.mem_used_mb)} / ${hbytes(sys.mem_total_mb)}</span>` : '',
       sys.host ? `<span>· <span class="mono">${esc(sys.host)}</span></span>` : '',
     ].join('');
-    $('#tacts').innerHTML = `${densitySeg()}<button class="btn primary" onclick="openInstaller()">＋ 新建服务器</button>`;
+    // 「全部停止」是紧急刹车：一键停掉所有服务器并挂起守护进程（不再自启、重启、跑定时任务）。
+    // 挂起之后同一个位置换成「恢复托管」，不然用户找不到撤销的入口。
+    const paused = !!(S.host && S.host.paused);
+    if (!S.host) loadHostSilent();
+    $('#tacts').innerHTML = `${densitySeg()}
+      ${paused
+        ? `<button class="btn sm" title="撤销「全部停止」，让守护进程重新接管自启/重启/定时任务" onclick="resumeHost()">恢复托管</button>`
+        : `<button class="btn bad sm" title="停掉所有服务器，并挂起守护进程（不再自启、重启、跑定时任务）" onclick="stopAll()">全部停止</button>`}
+      <button class="btn primary" onclick="openInstaller()">＋ 新建服务器</button>`;
     paintTabs();
     return;
   }
@@ -420,6 +445,57 @@ async function act(what) {
   }
 }
 
+/* 顶栏那个「全部停止」的状态来源：只想知道守护进程挂没挂起，
+   不需要整套 /host + policy，所以单独拉一次、拿到就重画顶栏。 */
+async function loadHostSilent() {
+  if (S.hostLoading) return;
+  S.hostLoading = true;
+  try {
+    S.host = await api('/host');
+    renderTop();
+  } catch (e) {
+    /* 托管没跑也不影响首页，静默忽略 */
+  } finally {
+    S.hostLoading = false;
+  }
+}
+
+async function stopAll() {
+  if (S.busy) return;
+  if (!confirm('停掉所有服务器，并挂起守护进程？\n\n挂起期间不会自启、不会崩溃重启、也不会跑定时备份。\n想恢复点顶栏的「恢复托管」。')) return;
+  S.busy = true;
+  try {
+    toast('正在全部停止（优雅关服，可能要几十秒）…');
+    const r = await api('/stop-all', { method: 'POST', body: {} });
+    const ok = (r.stopped || []).length;
+    const bad = (r.failed || []).length;
+    toast(`已停 ${ok} 台${bad ? `，${bad} 台没在超时内退出（可再来一次强制）` : ''}`, bad ? '' : 'ok');
+    S.host = { ...(S.host || {}), paused: true };
+    await loadInstances(true);
+    await reloadInfo();
+    render();
+  } catch (e) {
+    toast(e.message, 'bad');
+  } finally {
+    S.busy = false;
+  }
+}
+
+async function resumeHost() {
+  if (S.busy) return;
+  S.busy = true;
+  try {
+    await api('/resume', { method: 'POST' });
+    toast('托管已恢复：守护进程会重新接管自启和定时任务', 'ok');
+    S.host = { ...(S.host || {}), paused: false };
+    renderTop();
+    await loadInstances(true);
+  } catch (e) {
+    toast(e.message, 'bad');
+  } finally {
+    S.busy = false;
+  }
+}
 /* ------------------------------------------------------------ 主渲染 */
 function render() {
   const body = $('#body');
@@ -433,7 +509,7 @@ function render() {
     return;
   }
   if (!S.info) {
-    body.innerHTML = '<div class="empty" style="padding:60px 20px">左边选一个服务器，或点「新建服务器」装一个整合包。</div>';
+    body.innerHTML = '<div class="empty" style="padding:60px 20px">请选择左侧服务器，或新建一个。</div>';
     return;
   }
   if (S.tab === 'console') renderConsole();
@@ -461,7 +537,7 @@ function renderConsole() {
     <div class="console">
       <div class="term" id="term"></div>
       <div class="cmdbar">
-        <input id="cmd" placeholder="${running ? '输入命令，回车发送（走 RCON，例如 say hi / list / time set day）' : '服务器没运行，启动后才能发命令'}"
+        <input id="cmd" placeholder="${running ? '输入命令并回车（经 RCON 发送，例如 say hi、list）' : '服务端未运行，启动后可发送命令'}"
                ${running ? '' : 'disabled'}
                onkeydown="if(event.key==='Enter')sendCmd()">
         <button class="btn ${running ? 'primary' : ''}" onclick="sendCmd()" ${running ? '' : 'disabled'}>发送</button>
@@ -565,7 +641,7 @@ function paintCrash() {
       <div class="why">${esc(d.why || '')}</div>
       ${fixes ? `<ol>${fixes}</ol>` : ''}
       <div class="fixes">
-        ${auto ? `<button class="btn primary sm" onclick="crashFix('${auto}')">一键修：${esc(FIX_LABEL[auto])}</button>` : ''}
+        ${auto ? `<button class="btn primary sm" onclick="crashFix('${auto}')">修复：${esc(FIX_LABEL[auto])}</button>` : ''}
         <button class="btn sm" onclick="loadCrash(1)">重新检测</button>
         <button class="btn ghost sm" onclick="S.crash=null;paintCrash()">先不管</button>
       </div>
@@ -941,24 +1017,24 @@ function renderSettings() {
   const known = new Set();
   let html = `
     <div class="card" style="margin-bottom:14px">
-      <h3>实例 <span class="hint">这些是 mcauto 自己记住的，改完下次启动生效</span></h3>
+      <h3>实例 <span class="hint">由 mcauto 记录，修改后下次启动生效</span></h3>
       <div class="form">
         <div class="field"><label>堆内存</label>
           <input id="cf_memory" type="text" value="${esc(i.memory)}">
-          <div class="tip">-Xmx，4G/6G 这种写法。官方建议不超过物理内存的一半</div></div>
+          <div class="tip">-Xmx，4G/6G 这种写法都行。不设上限，按需填</div></div>
         <div class="field"><label>端口</label><input id="cf_port" type="number" value="${i.port}"></div>
         <div class="field wide"><label>额外的 JVM 参数</label>
           <textarea id="cf_jvm" rows="3" spellcheck="false"
                  placeholder="-XX:+UseZGC …（留空用默认 Aikar 参数）">${esc((i.launcher && i.launcher.jvm_flags || []).join(' '))}</textarea>
-          <div class="tip">留空就用内置的 Aikar 全套 G1 参数（区块加载/GC 停顿已调过）</div></div>
-        <div class="field wide"><label>性能预设 <span class="hint">点一下把内存、视距、模拟距离、JVM 参数一起填好，再点保存</span></label>
+          <div class="tip">留空则使用内置 Aikar G1 参数集</div></div>
+        <div class="field wide"><label>性能预设 <span class="hint">一次性填入内存、视距、模拟距离与 JVM 参数</span></label>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="btn sm" onclick="applyPreset('low')">低配（2 人 / 1 核 2G）</button>
             <button type="button" class="btn sm" onclick="applyPreset('mid')">均衡（10 人 / 4G）</button>
             <button type="button" class="btn sm" onclick="applyPreset('high')">高配（20 人 / 6G+）</button>
             <button type="button" class="btn sm ghost" onclick="applyPreset('aikar')">只重置 JVM 为 Aikar</button>
           </div>
-          <div class="tip">视距越小越省 CPU 和带宽；玩家超过 10 人时模拟距离别超过 6</div></div>
+          <div class="tip">视距与模拟距离越小越省 CPU 与带宽，10 人以上建议模拟距离 ≤ 6</div></div>
       </div>
       <div style="margin-top:12px;display:flex;gap:8px">
         <button class="btn primary" onclick="saveInstanceConfig()">保存实例设置</button>
@@ -987,8 +1063,72 @@ function renderSettings() {
     <div style="display:flex;gap:8px;margin-top:12px;align-items:center">
       <button class="btn primary" onclick="saveProps()">保存 server.properties</button>
       <span style="color:var(--dim2);font-size:12px">改完需要重启服务器才生效</span>
-    </div>`;
+    </div>
+    <div class="card reveal" style="margin-top:14px" id="updcard"><div class="empty">正在查 mcauto 更新…</div></div>`;
   $('#body').innerHTML = html;
+  loadUpdate();
+}
+
+/* ------------------------------------------------------------ 程序更新 */
+/* 这里更新的是 mcauto 自己（面板+客户端），不是 Minecraft 服务端。
+   下载完只解包、生成替换脚本，不覆盖正在运行的目录——Windows 上正被占用的
+   exe 换不掉，硬换会把装好的东西搞成两半。 */
+async function loadUpdate(force) {
+  const card = $('#updcard');
+  if (!card) return;
+  if (force) card.innerHTML = '<div class="empty">正在重新检查…</div>';
+  try {
+    S.update = await api('/update', { method: force ? 'POST' : 'GET' });
+  } catch (e) {
+    card.innerHTML = `<div class="empty">检查更新失败：${esc(e.message)}</div>`;
+    return;
+  }
+  paintUpdate();
+}
+
+function paintUpdate() {
+  const card = $('#updcard');
+  if (!card) return;
+  const u = S.update;
+  if (!u) { card.innerHTML = '<div class="empty">没有更新信息</div>'; return; }
+  const cur = esc(u.current || '?');
+  const latest = u.latest ? esc(u.latest) : '—';
+  let state;
+  if (u.error) {
+    state = `<span class="pill off">检查失败</span><div class="muted" style="margin-top:6px">${esc(u.error)}</div>`;
+  } else if (u.newer) {
+    state = `<span class="pill on">有新版本 ${latest}</span>
+      <div class="muted" style="margin-top:6px">${esc((u.notes || '').slice(0, 600))}</div>`;
+  } else {
+    state = '<span class="pill ok">已经是最新</span>';
+  }
+  card.innerHTML = `
+    <h3>更新 mcauto <span class="hint">面板和客户端本体，跟服务端版本无关</span></h3>
+    <div class="kv" style="margin-bottom:10px">
+      <b>当前版本</b><span class="mono">${cur}</span>
+      <b>最新版本</b><span class="mono">${latest}</span>
+      <b>检查于</b><span>${u.checked_at ? hdt(u.checked_at) : '—'}${u.cached ? '（缓存）' : ''}</span>
+    </div>
+    ${state}
+    <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn sm" onclick="loadUpdate(1)">重新检查</button>
+      ${u.newer ? '<button class="btn primary sm" onclick="applyUpdate(this)">下载并准备安装</button>' : ''}
+    </div>
+    ${u.newer ? `<div class="tip" style="margin-top:8px">下载后会解包到 .mcauto-update 并生成替换脚本；
+      关掉 mcauto 再运行那个脚本才算装上——正在用的 exe 换不掉。</div>` : ''}`;
+}
+
+async function applyUpdate(btn) {
+  if (btn) { btn.disabled = true; btn.textContent = '下载中…'; }
+  try {
+    const r = await api('/update/apply', { method: 'POST' });
+    toast('已下载并准备好：' + (r.script || '见 .mcauto-update'), 'ok');
+    S.update = null;
+    loadUpdate();
+  } catch (e) {
+    toast(e.message, 'bad');
+    if (btn) { btn.disabled = false; btn.textContent = '下载并准备安装'; }
+  }
 }
 
 /* 性能预设：开服最常见的问题就是视距/内存/GC 参数不配套。
@@ -1263,7 +1403,7 @@ async function openProject(slug) {
         <div class="field"><label>实例名</label><input id="iname" value="${esc(r.slug)}"></div>
         <div class="field"><label>堆内存 <span class="unit">写 4G 或 4096 都行</span></label>
           <input id="imem" value="6G">
-          <div class="tip">纯原版 2–4G；整合包 6–8G。别超过物理内存一半。</div></div>
+          <div class="tip">纯原版 2–4G；整合包 6–8G。不设上限，按需填。</div></div>
         <div class="field"><label>端口 <span class="unit">1–65535</span></label>
           <input id="iport" value="25565">
           <div class="tip">玩家进服填的号；同一台机器两个服不能一样。</div></div>
@@ -1300,16 +1440,26 @@ const WAYS = [
   {
     id: 'pack', tag: '推荐', t: '装一个整合包',
     d: '别人配好的玩法：宝可梦、科技、冒险、空岛……只挑服务端要的那部分模组装，客户端专用的不占地方。',
-    l: '适合：想直接开一个有内容的服',
+    l: '适合：希望开箱即有内容的服务端',
   },
   {
     id: 'clean', tag: '', t: '开纯净服务端',
     d: '原版内容 + 插件。Paper 有插件生态和内置 /tps 命令，Purpur 是它的增强分支，Vanilla 是纯原版。',
-    l: '适合：生存服、小游戏、想自己装插件',
+    l: '适合：生存服、小游戏、自行选装插件',
+  },
+  {
+    id: 'upload-server', tag: '', t: '上传服务端包',
+    d: '已经有整理好的服务端整合包（.zip / .mrpack，带 mods、config、eula.txt），直接铺开装成实例，不做转换。',
+    l: '适合：别人给的服务端包、自己导出的服务端',
+  },
+  {
+    id: 'upload-client', tag: '实验性', t: '上传客户端包转服务端',
+    d: '手头只有客户端整合包时用：读 mod 元数据与目录约定，剔掉客户端专用部分，转成服务端。',
+    l: '实验性：转换结果需人工复核',
   },
   {
     id: 'browse', tag: '', t: '先看看有什么包',
-    d: '不确定玩什么就先翻「发现」：一页里有下载量最高的服务端整合包，点一下就能装。',
+    d: '尚未确定类型时可浏览「发现」：按下载量排序的服务端整合包，可直接安装。',
     l: '适合：还没想好玩什么',
   },
 ];
@@ -1335,6 +1485,7 @@ function wizHead(step, title, sub) {
 
 function wizPaint() {
   if (WIZ.step === 1) return wizStep1();
+  if (WIZ.way.indexOf('upload') === 0) return wizStep2Upload();
   if (WIZ.way === 'clean') return WIZ.step === 3 ? wizStep3() : wizStep2Clean();
   return WIZ.step === 3 ? wizStep3() : wizStep2Pack();
 }
@@ -1346,9 +1497,9 @@ function wizStep1() {
       <div class="wd">${esc(w.d)}</div>
       <div class="wl">${esc(w.l)}</div>
     </div>`).join('');
-  openModal(`${wizHead(1, '怎么建', '三种起法，点一下就往下走。装完还能换版本，选错不用重来。')}
+  openModal(`${wizHead(1, '怎么建', '五种创建方式，安装后可切换版本与加载器。')}
     <div class="ways">${cards}</div>
-    <div class="tip" style="margin-top:14px">两条路都能用同一个数据目录；同一台机器可以开多个服，端口错开就行。</div>
+    <div class="tip" style="margin-top:14px">各方式共用同一数据目录；同机可运行多个实例，端口需错开。</div>
     <div class="foot"><button class="btn ghost" onclick="closeModal()">取消</button></div>`);
 }
 
@@ -1358,8 +1509,134 @@ function wizPick(id) {
   }
   WIZ.way = id; WIZ.step = 2;
   if (id === 'clean') WIZ.mem = '4G'; else WIZ.mem = '6G';
+  if (id.indexOf('upload') === 0) { PK.plan = null; PK.uid = ''; PK.mode = id === 'upload-client' ? 'convert' : 'server'; }
   WIZ.port = nextPort();
   wizPaint();
+}
+
+/* ------------------------------------------------- 上传压缩包（实验性） */
+/* 为什么单开一条路径：这类包没有 slug、也没有统一布局，只能先解压看目录结构，
+   再按内容分类。所以流程固定为 上传 → 识别 → 人工确认 → 转换，中途不做猜测。 */
+const PK = { uid: '', name: '', busy: false, plan: null, err: '', mem: '6G', port: 0, mode: 'server', mc: '', loader: '' };
+
+function pkIsConvert() { return PK.mode === 'convert'; }
+
+function wizStep2Upload() {
+  if (!PK.port) PK.port = nextPort();
+  const head = pkIsConvert()
+    ? `<h2>上传客户端包转服务端<span class="sub" style="margin-left:8px">实验性功能</span></h2>
+    <div class="sub">识别 mod 与目录结构后转成服务端，无法保证所有整合包都能完整还原。</div>`
+    : `<h2>上传服务端包<span class="sub" style="margin-left:8px">直接安装</span></h2>
+    <div class="sub">按包里现有的布局铺开安装，不改动 mod、配置与目录。</div>`;
+  const warn = pkIsConvert() ? `<div class="tip" style="border-color:rgba(245,176,75,.35);color:#f5b04b">
+      实验性：只做静态识别（jar 内 mod 元数据 + 目录约定），不含运行期验证。转换后请先启动一次并检查日志。</div>`
+    : `<div class="tip">包里若有 resourcepacks / shaderpacks / screenshots 这类客户端目录会被跳过；存档默认不导入。</div>`;
+
+  if (!PK.plan) {
+    const busy = PK.busy ? '<span class="hint">上传并识别中…</span>' : '';
+    return openModal(head + warn + `
+      <div class="field" style="margin-top:12px"><label>选择压缩包 <span class="hint">.zip / .mrpack，单文件</span></label>
+        <input type="file" id="pkfile" accept=".zip,.mrpack" onchange="pkUpload()">
+        ${busy}</div>
+      ${PK.err ? '<div class="tip">' + esc(PK.err) + '</div>' : ''}
+      <div class="foot"><button class="btn ghost" onclick="closeModal()">取消</button></div>`);
+  }
+
+  const p = PK.plan;
+  const c = p.counts || {};
+  const keep = (p.server_mods || []).slice(0, 8).map(function (m) {
+    return '<div class="kv"><span>' + esc(m.split('/').pop()) + '</span><b>保留</b></div>';
+  }).join('');
+  const gone = (p.client_mods || []).slice(0, 8).map(function (m) {
+    return '<div class="kv"><span>' + esc(m.name.split('/').pop()) + '</span><b style="color:var(--dim)">剔除</b></div>';
+  }).join('');
+  return openModal(head + `
+    <div class="card" style="margin-top:10px"><div class="h2row"><h3>识别结果</h3>
+      <span class="sub">${esc(p.kind || '-')} · ${esc(p.loader || '未识别')} · MC ${esc(p.minecraft || '未识别')}</span></div>
+      <div class="kv"><span>${pkIsConvert() ? '服务端 mod' : 'mod'}</span><b>${c.server_mods || 0} 个</b></div>
+      ${pkIsConvert() ? `<div class="kv"><span>客户端专用（已剔除）</span><b>${c.client_mods || 0} 个</b></div>` : ''}
+      <div class="kv"><span>保留目录</span><b>${(p.keep_dirs || []).map(esc).join('、') || '无'}</b></div>
+      <div class="kv"><span>丢弃目录</span><b>${(p.drop_dirs || []).map(esc).join('、') || '无'}</b></div>
+      <div class="kv"><span>存档</span><b>${(p.worlds || []).length ? '发现 ' + p.worlds.length + ' 个，默认不导入' : '无'}</b></div>
+      ${keep}${gone}
+    </div>
+    <div class="grid2" style="margin-top:10px">
+      <div class="field"><label>MC 版本 <span class="hint">没认出来就手填</span></label>
+        <input id="pk-mc" value="${esc(PK.mc || p.minecraft || '')}" placeholder="1.21.1" oninput="PK.mc=this.value"></div>
+      <div class="field"><label>加载器</label>
+        <select id="pk-loader" onchange="PK.loader=this.value">
+          ${['', 'fabric', 'forge', 'neoforge', 'quilt', 'paper', 'purpur', 'vanilla'].map(function (x) {
+            const cur = PK.loader || p.loader || '';
+            return '<option value="' + x + '"' + (x === cur ? ' selected' : '') + '>' + (x || '自动 / 原版') + '</option>';
+          }).join('')}
+        </select></div>
+    </div>
+    <div class="grid2" style="margin-top:10px">
+      <div class="field"><label>堆内存</label><input id="pk-mem" value="${esc(PK.mem)}" oninput="PK.mem=this.value"></div>
+      <div class="field"><label>端口 <span class="hint">被占用会自动顺延</span></label><input id="pk-port" value="${PK.port}" oninput="PK.port=this.value"></div>
+    </div>
+    ${PK.err ? '<div class="tip">' + esc(PK.err) + '</div>' : ''}
+    <div class="foot"><button class="btn ghost" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="pkConvert(this)">${pkIsConvert() ? '开始转换' : '开始安装'}</button></div>`);
+}
+
+async function pkUpload() {
+  const input = $('#pkfile');
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  PK.busy = true; PK.err = '';
+  wizPaint();
+  try {
+    const uid = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+    const res = await fetch('/api/upload/' + uid, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name) },
+      body: file,
+    });
+    if (!res.ok) throw new Error('上传失败：HTTP ' + res.status);
+    PK.uid = uid; PK.name = file.name.replace(/\.[^.]+$/, '');
+    const r = await fetch('/api/pack/inspect', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ upload: uid }),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || '识别失败');
+    PK.plan = data;
+    PK.mc = data.minecraft || '';
+    PK.loader = data.loader || '';
+    if (data.ports && data.ports.port) PK.port = data.ports.port;
+    if (!data.minecraft) PK.err = '没认出 MC 版本，请在下面手填（如 1.21.1）';
+  } catch (e) {
+    PK.err = String((e && e.message) || e);
+  } finally {
+    PK.busy = false;
+    wizPaint();
+  }
+}
+
+async function pkConvert(btn) {
+  if (!PK.uid) return;
+  btn.disabled = true; btn.textContent = '提交中…';
+  const plan = PK.plan || {};
+  const body = {
+    upload: PK.uid, name: PK.name, memory: PK.mem, port: Number(PK.port) || 0,
+    convert: pkIsConvert(), with_worlds: false,
+    mc: (PK.mc || plan.minecraft || '').trim(), loader: (PK.loader || plan.loader || '').trim(),
+  };
+  try {
+    const r = await fetch('/api/pack/convert', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || '提交失败');
+    closeModal();
+    if (typeof loadList === 'function') { await loadList(); }
+    S.tab = 'tasks'; renderTop(); render();
+    toast(pkIsConvert() ? '已开始转换，进度见「任务」' : '已开始安装，进度见「任务」');
+  } catch (e) {
+    btn.disabled = false; btn.textContent = pkIsConvert() ? '开始转换' : '开始安装';
+    toast(String((e && e.message) || e), true);
+  }
 }
 
 /* 下一个没被占用的端口：先看面板里已有的实例，再看本机 25565 起有没有人监听 */
@@ -1387,7 +1664,7 @@ function wizMemField(label) {
       <label>${label} <span class="unit">写 6G 或 6144 都行</span></label>
       <input id="w-mem" value="${esc(WIZ.mem)}" oninput="wizCheck()" placeholder="6G">
       ${memChips(WIZ.way === 'clean')}
-      <div class="tip">纯原版 2–4G 够；整合包 6–8G 起步；人多再加。<b>不要超过物理内存的一半</b>，也别写裸字节数。</div>
+      <div class="tip">纯原版 2–4G 够；整合包 6–8G 起步；人多再加。<b>不设上限，填多少都放行</b>。写 6G 或 6144 都行（裸数字按 MB 算）。</div>
       <div class="live" id="w-live-mem"></div>
     </div>`;
 }
@@ -1433,9 +1710,26 @@ function wizCheck() {
     const r = parseMem(memEl.value);
     if (r.err) { liveMem.className = 'live bad'; liveMem.textContent = '✗ ' + r.err; ok = false; }
     else if (r.mb < 512) { liveMem.className = 'live bad'; liveMem.textContent = `✗ 只有 ${r.mb} MB，JVM 起不来（最少 512 MB）`; ok = false; }
-    else if (phys && r.mb > phys * 0.8) { liveMem.className = 'live bad'; liveMem.textContent = `✗ ${r.mb} MB 超过内存的 80%（本机 ${phys} MB），会被系统杀`; ok = false; }
-    else if (phys && r.mb > phys * 0.5) { liveMem.className = 'live'; liveMem.textContent = `! ${r.mb} MB 偏多，留点给系统更稳`; }
-    else { liveMem.className = 'live ok'; liveMem.textContent = `✓ 等于 ${(r.mb / 1024).toFixed(1)} GB`; }
+    else {
+      // 平台不同，能填多少差很多：
+      //   Windows：驱动 + 内核态 + 桌面占用大，超过物理内存 80% 基本就是等 OOM
+      //   Linux：页缓存是可回收的，把物理内存几乎全给 JVM 是常规做法，
+      //          只有真占满时才会被 OOM killer 挑中，所以这里只警告不拦
+      // 用户要求：堆内存不做任何上限拦截，填多少都放行。
+      // 只提示"是不是写得有点大/有点小"，不挡下一步；真起不来由启动失败诊断去解释。
+      const isWin = !!(S.sys && S.sys.is_windows);
+      const gb = (r.mb / 1024).toFixed(1);
+      if (phys && r.mb > phys) {
+        liveMem.className = 'live';
+        liveMem.textContent = `✓ ${r.mb} MB（${gb} GB）已放行；比本机物理内存（${phys} MB）还大，真用满会被系统杀掉`;
+      } else if (r.mb < 512) {
+        liveMem.className = 'live';
+        liveMem.textContent = `✓ ${r.mb} MB 已放行；低于 512 MB 大多数整合包起不来`;
+      } else {
+        liveMem.className = 'live ok';
+        liveMem.textContent = `✓ 等于 ${gb} GB`;
+      }
+    }
   }
 
   const portEl = $('#w-port'), livePort = $('#w-live-port');
@@ -1472,13 +1766,13 @@ function wizCheck() {
 
 /* ---------- 第二步：整合包 ---------- */
 function wizStep2Pack() {
-  openModal(`${wizHead(2, '装整合包', '先搜一个包，点一下选中；版本、加载器它会自己带出来，你只需要确认内存和端口。')}
+  openModal(`${wizHead(2, '装整合包', '搜索并选中整合包；版本与加载器自动匹配，仅需确认内存与端口。')}
     <div class="field" style="margin-bottom:12px"><label>搜索整合包</label>
       <div style="display:flex;gap:8px">
         <input id="w-q" placeholder="关键词，例如 optimize / cobblemon / skyblock" onkeydown="if(event.key==='Enter'){event.preventDefault();wizSearch()}">
         <button class="btn primary" onclick="wizSearch()">搜索</button>
       </div>
-      <div class="tip">只列「服务端能装」的包。不知道怎么选就直接点搜索，按下载量排。</div>
+      <div class="tip">仅列出支持服务端的整合包，默认按下载量排序。</div>
     </div>
     <div id="w-packs" class="packs" style="max-height:270px;overflow:auto"></div>
     <div id="w-form"></div>
@@ -1671,11 +1965,11 @@ function renderHost() {
         <div class="field"><label>开机/守护启动时自动启动</label>
           <label class="switch"><input id="pl_auto_start" type="checkbox" ${on('auto_start')}>
           <span style="color:var(--dim2);font-size:12px">开</span></label>
-          <div class="tip">服务器重启后没人管也能自己起来</div></div>
+          <div class="tip">服务器重启后自动恢复</div></div>
         <div class="field"><label>崩溃后自动重启</label>
           <label class="switch"><input id="pl_auto_restart" type="checkbox" ${on('auto_restart')}>
           <span style="color:var(--dim2);font-size:12px">开</span></label>
-          <div class="tip">只认非正常退出；你手动停的不会被拉起来</div></div>
+          <div class="tip">仅处理非正常退出；手动停止的实例不会被拉起</div></div>
         <div class="field"><label>重启等待（秒）</label>${num('restart_delay', p.restart_delay)}
           <div class="tip">进程退干净再起，避免世界锁冲突</div></div>
         <div class="field"><label>每小时最多重启</label>${num('restart_burst', p.restart_burst)}
@@ -2040,11 +2334,107 @@ function renderTools(keep) {
       <canvas id="perfcv"></canvas>
     </div>
     <div class="card reveal" style="margin-top:14px" id="memcard"><div class="empty">正在读 JVM 的内存账本…</div></div>
-    <div class="card reveal" style="margin-top:14px" id="benchcard"><div class="empty">正在读跑分记录…</div></div>`;
+    <div class="card reveal" style="margin-top:14px" id="benchcard"><div class="empty">正在读跑分记录…</div></div>
+    <div class="card reveal" style="margin-top:14px" id="auditcard"><div class="empty">正在扫最近一次启动的日志…</div></div>
+    <div class="card reveal" style="margin-top:14px" id="gbcard"><div class="empty">正在读 Geekbench 记录…</div></div>`;
   paintTools();
   setTimeout(drawPerf, 40);
   loadMemory();
   loadBench();
+  loadAudit();
+  loadGb();
+}
+
+/* ------------------------------------------------------------ 启动审计 */
+/* 服务器"起来但满屏 WARN"是最常见的情况，崩溃检测抓不到。这里扫最近一次启动的
+   日志，把认得出的毛病连同解决办法一次列全（和客户端工具页的「启动审计」同一份数据）。 */
+async function loadAudit() {
+  const card = $('#auditcard');
+  if (!card || !S.name) return;
+  try {
+    S.audit = await api('/instances/' + encodeURIComponent(S.name) + '/startup-audit?tail=400');
+  } catch (e) {
+    card.innerHTML = `<div class="empty">读不到启动日志：${esc(e.message)}</div>`;
+    return;
+  }
+  paintAudit();
+}
+
+function paintAudit() {
+  const card = $('#auditcard');
+  if (!card) return;
+  const a = S.audit || {};
+  const items = a.items || [];
+  const head = '<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">'
+    + '<h3 style="margin:0">启动审计 <span class="hint">扫最近一次启动的 ' + (a.lines || 0) + ' 行日志</span></h3>'
+    + '<span style="flex:1"></span>'
+    + '<button class="btn xs ghost" onclick="loadAudit()">重扫</button></div>';
+  if (!items.length) {
+    card.innerHTML = head + '<div class="muted">没在日志里认出毛病。真出问题就翻下面的日志，或者在控制台搜关键字。</div>';
+    return;
+  }
+  const tone = { error: 'bad', warn: '' };
+  card.innerHTML = head + items.map((it) => `
+    <div style="padding:8px 0;border-bottom:1px solid var(--line)">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span class="tag ${tone[it.level] || ''}">${it.level === 'error' ? '错误' : '警告'}</span>
+        <b>${esc(it.title)}</b>
+      </div>
+      ${it.why ? `<div class="muted" style="margin-top:4px">${esc(it.why)}</div>` : ''}
+      ${(it.fixes || []).length
+        ? `<div class="muted" style="margin-top:4px;font-size:11.5px">怎么办：${it.fixes.map(esc).join('；')}</div>` : ''}
+      ${it.sample ? `<div class="mono" style="margin-top:5px;font-size:11px;color:var(--dim2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(it.sample)}">${esc(it.sample)}</div>` : ''}
+    </div>`).join('');
+}
+
+/* ------------------------------------------------------------ Geekbench */
+/* 跟上面那张「跑分」不是一回事：那张量的是 Minecraft 启动/存盘/刻时长，
+   这张是整机 Geekbench（客户端工具页也有）。一次好几分钟，所以跑起来是异步的。 */
+async function loadGb() {
+  const card = $('#gbcard');
+  if (!card) return;
+  try {
+    S.gb = await api('/geekbench');
+  } catch (e) {
+    card.innerHTML = `<div class="empty">读不到 Geekbench：${esc(e.message)}</div>`;
+    return;
+  }
+  paintGb();
+}
+
+function paintGb() {
+  const card = $('#gbcard');
+  if (!card) return;
+  const g = S.gb || {};
+  const vers = g.versions || {};
+  const hist = g.history || [];
+  const runs = vers['6'] || vers['5'] || {};
+  const head = '<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap">'
+    + '<h3 style="margin:0">Geekbench <span class="hint">整机跑分，跟上面的「跑分」不是一回事</span></h3>'
+    + `<span class="muted">${esc(g.engine || '')}</span>`
+    + '<span style="flex:1"></span>'
+    + '<button class="btn xs" onclick="runGb(6)">跑 GB6</button>'
+    + '<button class="btn xs ghost" onclick="loadGb()">刷新</button></div>';
+  const why = g.why ? `<div class="muted" style="margin-top:4px">${esc(g.why)}</div>` : '';
+  const rows = hist.slice(0, 5).map((h) => `<div style="display:flex;gap:10px;padding:6px 0;border-bottom:1px solid var(--line);align-items:baseline">
+      <span class="mono" style="min-width:74px">GB${esc(h.version)}</span>
+      <span>单核 <b>${h.single == null ? '—' : h.single}</b></span>
+      <span>多核 <b>${h.multi == null ? '—' : h.multi}</b></span>
+      <span class="muted" style="flex:1">${esc(h.host || '')}</span>
+      <span class="muted">${esc(hts(h.at))}</span>
+      ${h.url ? `<a class="mono" href="${esc(h.url)}" target="_blank" rel="noopener" style="font-size:11px">结果</a>` : ''}
+    </div>`).join('');
+  card.innerHTML = head + why + (rows || '<div class="muted">还没有跑过分。</div>')
+    + `<div class="muted" style="margin-top:8px;font-size:11.5px">首次运行 GB6 将下载官方包（约 200 MB），完成后自动记录；同一台机器通常无需重复。</div>`;
+}
+
+async function runGb(version) {
+  try {
+    toast('Geekbench 已开始，要几分钟；跑完点「刷新」看成绩');
+    await api('/geekbench/run?version=' + encodeURIComponent(version), { method: 'POST', body: {} });
+  } catch (e) {
+    toast(e.message, 'bad');
+  }
 }
 
 function paintTools() {
@@ -2494,7 +2884,7 @@ function drawPerf() {
     g.beginPath(); g.moveTo(pad.l, y); g.lineTo(pad.l + iw, y); g.stroke();
     g.fillText(String(100 - i * 25), 6, y + 3);
   }
-  if (n < 2) { g.fillText('数据还不够，等几秒…', pad.l + 8, pad.t + 16); return; }
+  if (n < 2) { g.fillText('采样不足', pad.l + 8, pad.t + 16); return; }
 
   const maxRss = Math.max(256, ...rss) * 1.12;
   const x = (i) => pad.l + iw * (i / Math.max(1, n - 1));
@@ -2588,19 +2978,21 @@ async function doVersion() {
 }
 
 /* ------------------------------------------------------------ 任务 */
-/* ------------------------------------------------- 总体配色（整站换肤） */
+/* ------------------------------------------------- 总体配色（与客户端同一套调色板） */
+/* 这六套就是原生客户端「配色」页里的六套，色值来自 mcauto/shared/theme.json，
+   客户端由 _gen_theme.py 生成 theme_gen.rs，网页这边直接读 CSS 里的 --p-*。 */
 const THEMES = [
-  ['aurora', '极光', '紫青粉，默认，最接近游戏官网', ['#8b5cf6', '#22d3ee', '#f472b6']],
-  ['abyss', '深海', '冷蓝青，克制、偏工程感', ['#38bdf8', '#2dd4bf', '#818cf8']],
-  ['sakura', '樱雾', '粉紫偏柔，夜里看舒服', ['#f472b6', '#fda4af', '#a78bfa']],
-  ['forest', '森野', '绿与青柠，最不刺眼的一套', ['#34d399', '#a3e635', '#22d3ee']],
-  ['ember', '琥珀', '暖橙炭底，长时间盯日志不累', ['#f59e0b', '#fb7185', '#fbbf24']],
-  ['graphite', '石墨', '几乎无色相，只留一点蓝', ['#94a3b8', '#38bdf8', '#e2e8f0']],
+  ['mirror', '镜面', '中性冷灰，最接近原版面板', ['#c9d3e0', '#7e8ca3', '#5a6472']],
+  ['aurora', '极光', '紫青，默认，客户端同款', ['#a78bfa', '#22d3ee', '#7c5cff']],
+  ['sakura', '樱雾', '粉紫偏柔，夜里看舒服', ['#f9a8d4', '#fdba74', '#b06a8e']],
+  ['forest', '森野', '绿与青柠，最不刺眼的一套', ['#6ee7b7', '#a3e635', '#2f7d5c']],
+  ['ember', '琥珀', '暖橙炭底，长时间盯日志不累', ['#f5b04b', '#f97316', '#8a5a22']],
+  ['graphite', '石墨', '几乎无色相，只留一点灰', ['#94a3b8', '#64748b', '#3f4650']],
 ];
 
 function applyTheme(id, silent) {
   const hit = THEMES.find((t) => t[0] === id) ? id : 'aurora';
-  document.documentElement.dataset.theme = hit;
+  document.documentElement.dataset.pal = hit;
   try { localStorage.setItem('mc-theme', hit); } catch (e) { /* 隐私模式忽略 */ }
   if (!silent) toast('配色换成「' + (THEMES.find((t) => t[0] === hit) || [0, '极光'])[1] + '」了', 'ok');
   requestAnimationFrame(moveRailKey);
@@ -2609,16 +3001,16 @@ function applyTheme(id, silent) {
 function initTheme() {
   let saved = 'aurora';
   try { saved = localStorage.getItem('mc-theme') || 'aurora'; } catch (e) { /* 隐私模式忽略 */ }
-  // ?theme=abyss 强制指定（截图用）
+  // ?theme=mirror 强制指定（截图用）
   const forced = new URLSearchParams(location.search).get('theme');
   applyTheme(forced || saved, true);
 }
 
 function openTheme() {
-  const cur = document.documentElement.dataset.theme || 'aurora';
+  const cur = document.documentElement.dataset.pal || 'aurora';
   openModal(`<h3>总体配色</h3>
     <div class="muted" style="margin:6px 0 14px;line-height:1.6">
-      整套换：背景、面板、边框、强调色、极光层一起变，不是只改一个按钮。选完立刻生效，记在本机浏览器。
+      和原生客户端「配色」页是同一套：背景、面板、边框、强调色一起换，不是只改一个按钮。选完立刻生效，记在本机浏览器。
     </div>
     <div class="themes">${THEMES.map(([id, nm, hint, sw]) => `
       <button class="th ${id === cur ? 'on' : ''}" onclick="applyTheme('${id}');openTheme()">
@@ -2645,7 +3037,7 @@ function tpCfg(key, value) {
 async function setShareMode(mode) {
   try {
     await api('/tunnel/mode', { method: 'PUT', body: { mode } });
-    toast(mode === 'auto' ? '改为自动判断' : (mode === 'cloud' ? '按云服务器处理' : '按自己电脑处理'), 'ok');
+    toast(mode === 'auto' ? '改为自动判断' : (mode === 'cloud' ? '按云服务器处理' : '按本机处理'), 'ok');
     await loadTunnel();
   } catch (e) { toast('切换失败：' + e.message, 'bad'); }
 }
@@ -2698,7 +3090,7 @@ function tpCfgAll(pick) {
 async function showFrps() {
   try {
     const r = await api('/tunnel/frps?port=7000');
-    openModal(`<h3>在你自己那台云服务器上当中转</h3>
+    openModal(`<h3>在自有云服务器上作为中转</h3>
       <div class="muted" style="margin:6px 0 12px;line-height:1.6">
         把这段存成 <span class="mono">frps.toml</span>，同目录放 frps 二进制，运行
         <span class="mono">./frps -c frps.toml</span>；然后回到这个页面，服务器地址填它的公网 IP、token 填一样的。
@@ -2744,7 +3136,7 @@ function renderTunnel(keep) {
         <div>免费额度：<b>${esc(p.free || '—')}</b></div>
         <div>延迟：<b>${esc(p.latency || '—')}</b></div>
         <div>玩家要不要装东西：<b>${esc((p.players_install || '—').replace(/\*\*/g, ''))}</b></div>
-        ${p.needs && p.needs.length ? `<div>要你做的：<b>${p.needs.map((n) => esc(n)).join('；')}</b></div>` : ''}
+        ${p.needs && p.needs.length ? `<div>待完成：<b>${p.needs.map((n) => esc(n)).join('；')}</b></div>` : ''}
       </div>
     </div>`;
 
@@ -2760,12 +3152,12 @@ function renderTunnel(keep) {
   <div class="grid" style="grid-template-columns:1fr">
     <div class="card">
       <div class="h2row"><h3>这台机器是哪一种</h3>
-        <span class="pill ${mode === 'cloud' ? 'on' : 'off'}">${mode === 'cloud' ? '云服务器' : '自己电脑'}</span></div>
+        <span class="pill ${mode === 'cloud' ? 'on' : 'off'}">${mode === 'cloud' ? '云服务器' : '本机'}</span></div>
       <div class="muted" style="margin:6px 0 12px;line-height:1.6">${esc(host.note || '')}</div>
       <div class="mode">
         ${modeCard('auto', '🤖', '自动判断', '让 mcauto 按主板型号、开机时长、核数去猜。猜错就手动选下面两个。')}
         ${modeCard('cloud', '☁', '云服务器', '有公网 IP，玩家直连。要做的是：绑 0.0.0.0 + 安全组放行端口，不需要穿透。')}
-        ${modeCard('desktop', '🖥', '自己电脑', '在 NAT 后面，默认连不进来。要么路由做端口映射，要么往下选一个穿透方案。')}
+        ${modeCard('desktop', '🖥', '本机', '位于 NAT 之后，默认不可直连。可在路由器做端口映射，或选择下方穿透方案。')}
       </div>
       <div class="kv" style="margin-top:14px">
         <b>主机名</b><span class="mono">${esc(host.hostname || '—')}</span>
@@ -2783,7 +3175,7 @@ function renderTunnel(keep) {
     <div class="card">
       <div class="h2row"><h3>${esc(cur.name || '方案')}</h3>
         <span class="pill ${on ? 'on' : 'off'}">${on ? '穿透在跑' : '未启动'}</span></div>
-      ${cur.auto ? '' : `<div class="tip" style="margin-top:8px">这个方案需要手工配置，mcauto 只能给你说明——不冒充"一键"。</div>`}
+      ${cur.auto ? '' : `<div class="tip" style="margin-top:8px">这个方案需要手工配置，mcauto 仅提供说明，不承诺一键完成。</div>`}
       ${fields}
       ${pick === 'frp' ? `<div class="row" style="margin-top:10px"><button class="btn ghost sm" onclick="showFrps()">生成 frps 配置（给中转服务器用）</button></div>` : ''}
       <div class="row" style="margin-top:14px;flex-wrap:wrap">
@@ -2799,7 +3191,7 @@ function renderTunnel(keep) {
         </div>` : ''}
       ${st.log ? `<div class="muted" style="margin-top:14px;font-size:11.5px">最近日志</div>
         <div class="term" style="max-height:220px;margin-top:6px">${esc(st.log)}</div>` : ''}
-      ${!addr && on ? `<div class="tip" style="margin-top:10px">进程在跑但没有对外地址：有的客户端（playit）地址要去它自己的 Dashboard 看，或者再等几秒点刷新。</div>` : ''}
+      ${!addr && on ? `<div class="tip" style="margin-top:10px">进程运行中但暂无对外地址：部分客户端（如 playit）需在各自控制台查看，或稍后刷新。</div>` : ''}
     </div>
   </div>`;
   if (keep) box.scrollTop = scroll;
@@ -2859,7 +3251,7 @@ function renderDoctor(keep) {
       </div>
     </div>
     <div class="row" style="gap:8px">
-      ${fixable.length ? `<button class="btn ok sm" onclick="fixDiag()">一键修 ${fixable.length} 项</button>` : ''}
+      ${fixable.length ? `<button class="btn ok sm" onclick="fixDiag()">修复 ${fixable.length} 项</button>` : ''}
       <button class="btn ghost sm" onclick="S.doctor=null;loadDoctor()">重新体检</button>
     </div>
   </div>`;
@@ -2881,7 +3273,7 @@ function renderDoctor(keep) {
 
   box.innerHTML = `<section class="act">${head}</section>
     <section class="act"><div class="h2row"><div><h3>要处理的</h3>
-      <div class="muted">每条都写了为什么、怎么改；带「修」按钮的是确定性操作，点一下直接改文件。</div></div></div>
+      <div class="muted">每项均附原因与修改方式；带「修」按钮的为确定性操作，可直接修改文件。</div></div></div>
       <div class="grid" style="gap:14px">${groups || '<div class="glass" style="padding:22px;text-align:center" class="muted">没有需要处理的项。</div>'}</div>
     </section>
     <section class="act">${okBox}</section>`;
@@ -3083,7 +3475,7 @@ function paintBench() {
   const sup = b.supported || {};
   const head = '<div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">'
     + '<h3 style="margin:0">跑分</h3>'
-    + '<span class="muted">一次性世界 · 负载 ' + (b.entities || 0) + ' 只实体 · 你的存档不动</span>'
+    + '<span class="muted">一次性世界 · 负载 ' + (b.entities || 0) + ' 只实体 · 存档不受影响</span>'
     + '<span style="flex:1"></span>'
     + '<button class="btn xs" onclick="runBench()" id="benchgo">开始跑分</button></div>';
   const running = S.benchTask
@@ -3304,13 +3696,11 @@ function readBar(pct, color) {
 function homeStats() {
   const items = homeStatItems();
   return items.map((it, i) => `
-    <div class="glass reveal" style="transition-delay:${i * 70}ms;padding:20px">
-      <div class="zoom">
-        <div style="font-size:11.5px;color:var(--dim2);letter-spacing:.04em">${it.k}</div>
-        <div id="hv${i}" style="font-size:20px;font-weight:650;letter-spacing:-.015em;margin-top:5px">${esc(it.v)}</div>
-        <div class="readbar"><i id="hb${i}" style="width:${Math.max(0, Math.min(100, it.pct || 0)).toFixed(1)}%;background:linear-gradient(90deg,${it.c},rgba(255,255,255,.8))"></i></div>
-        <div style="font-size:11.5px;color:var(--dim2);margin-top:9px">${esc(it.sub)}</div>
-      </div>
+    <div class="glass">
+      <div style="font-size:11.5px;color:var(--dim2);letter-spacing:.02em">${it.k}</div>
+      <div class="hv" id="hv${i}" style="margin-top:4px">${esc(it.v)}</div>
+      <div class="readbar"><i id="hb${i}" style="width:${Math.max(0, Math.min(100, it.pct || 0)).toFixed(1)}%;background:linear-gradient(90deg,${it.c},rgba(255,255,255,.8))"></i></div>
+      <div style="font-size:11px;color:var(--dim2);margin-top:7px">${esc(it.sub)}</div>
     </div>`).join('');
 }
 
@@ -3345,8 +3735,8 @@ function homeServers() {
   const list = S.list || [];
   if (!list.length) {
     return `<div class="glass" style="text-align:center;padding:38px;grid-column:1/-1">
-      <div style="font-size:14.5px">还没有服务器</div>
-      <div style="font-size:12px;color:var(--dim2);margin-top:6px">先装一个整合包，或者开一个纯净 Paper 端。</div>
+      <div style="font-size:14.5px">暂无服务器</div>
+      <div style="font-size:12px;color:var(--dim2);margin-top:6px">选择要安装的整合包，或创建纯净 Paper 服务端。</div>
       <div class="hero-acts" style="margin-top:18px">
         <button class="btn primary" onclick="openInstaller()">＋ 装整合包</button>
         <button class="btn" onclick="openVanilla()">开纯净端</button>
@@ -3356,35 +3746,33 @@ function homeServers() {
     const on = !!i.running;
     const initial = (i.name || '?').trim().charAt(0).toUpperCase();
     const hue = INST_HUES[idx % INST_HUES.length];
-    return `<div class="glass srvcard" style="--c:${hue};padding:20px;transition-delay:${idx * 60}ms" onclick="enterServer('${esc(i.name)}')">
+    return `<div class="glass srvcard" style="--c:${hue}" onclick="enterServer('${esc(i.name)}')">
       <div class="glow"></div>
-      <div class="zoom">
-        <div class="s-top">
-          <div class="s-ico" style="display:grid;place-items:center;font-weight:700;color:${hue};font-size:16px;border-color:color-mix(in srgb,${hue} 45%,transparent)">${esc(initial)}</div>
-          <div style="min-width:0;flex:1">
-            <div class="s-nm">${esc(i.name)}</div>
-            <div class="s-meta">${esc(i.loaders || '')} · MC ${esc(i.minecraft || '?')}</div>
-          </div>
-          <span class="pill ${on ? 'on' : 'off'}">${on ? '运行中' : '已停止'}</span>
+      <div class="s-top">
+        <div class="s-ico" style="display:grid;place-items:center;font-weight:700;color:${hue};font-size:14px;border-color:color-mix(in srgb,${hue} 45%,transparent)">${esc(initial)}</div>
+        <div style="min-width:0;flex:1">
+          <div class="s-nm">${esc(i.name)}</div>
+          <div class="s-meta">${esc(i.loaders || '')} · MC ${esc(i.minecraft || '?')}</div>
         </div>
-        <div class="s-row">
-          <div class="s-kv">内存<b>${esc(i.memory || '—')}</b></div>
-          <div class="s-kv">端口<b>${esc(String(i.port || '—'))}</b></div>
-          <div class="s-kv">${on && i.pid ? 'PID<b>' + esc(String(i.pid)) + '</b>' : '状态<b>' + (on ? '在线' : '空闲') + '</b>'}</div>
-        </div>
-        <div style="font-size:11.5px;color:#c4b5fd;margin-top:16px">进入控制台 →</div>
+        <span class="pill ${on ? 'on' : 'off'}">${on ? '运行中' : '已停止'}</span>
       </div>
+      <div class="s-row">
+        <div class="s-kv">内存<b>${esc(i.memory || '—')}</b></div>
+        <div class="s-kv">端口<b>${esc(String(i.port || '—'))}</b></div>
+        <div class="s-kv">${on && i.pid ? 'PID<b>' + esc(String(i.pid)) + '</b>' : '状态<b>' + (on ? '在线' : '空闲') + '</b>'}</div>
+      </div>
+      <div style="font-size:11.5px;color:var(--acc);margin-top:12px">进入控制台 →</div>
     </div>`;
   }).join('');
 }
 
 const HOME_TILES = [
-  ['host', '⏱', '托管', '崩了自己起、到点自己备份、重启前先公告'],
-  ['plugins', '🧩', '插件商城', '两万多个插件，按服务端版本筛，点一下装上'],
-  ['worlds', '🗺', '地图互转', '服务端世界 ⇄ 单机存档，一键打包带走'],
-  ['pack', '📦', '整合包', '当前模组清单、每个 mod 的主页、一键更新'],
-  ['tools', '📊', '诊断工具', '磁盘去哪了、端口被谁占、日志里搜东西'],
-  ['discover', '🔍', '找整合包', '只列服务端能装的，不让你装完开不起来'],
+  ['host', '⏱', '托管', '自动重启、定时备份、重启前广播'],
+  ['plugins', '🧩', '插件', '按服务端版本筛选并安装'],
+  ['worlds', '🗺', '世界', '服务端世界与单机存档互转'],
+  ['pack', '📦', '整合包', '模组清单、来源与更新'],
+  ['tools', '📊', '诊断', '磁盘、端口与日志排查'],
+  ['discover', '🔍', '发现', '仅列出服务端可用的整合包'],
 ];
 
 function renderHome() {
@@ -3392,46 +3780,30 @@ function renderHome() {
   const on = list.filter((x) => x.running).length;
   const sys = S.sys || {};
   const first = list.length ? list[0].name : '';
+  // 和客户端首页同一套骨架：指标条 → 服务器卡 → 快捷入口。
+  // 不再有官网式大标题/极光球/滚动缩放——面板是工具，不是落地页。
   $('#body').innerHTML = `
-  <section class="hero" id="hero">
-    ${homeOrbs(0.16)}
-    <div class="hero-in">
-      <span class="kicker">● 面板在线 · ${on} 台在跑${sys.host ? ' · ' + esc(sys.host) : ''}</span>
-      <h2>把开服这件事<br>变成点几下</h2>
-      <p>Modrinth 一键装整合包、进程崩了自动拉起、到点自动备份、世界一键搬进单机存档。
-         不用背命令，也不用在论坛里翻半天配置文件。</p>
-      <div class="hero-acts">
-        <button class="btn primary big glow" onclick="scrollToAct('act-servers')">看看我的服务器 ↓</button>
-        <button class="btn big" onclick="openInstaller()">＋ 装一个整合包</button>
-        ${first ? `<button class="btn big ghost" onclick="enterServer('${esc(first)}')">直接进控制台</button>` : ''}
-      </div>
+  <div class="home">
+    <div class="homestat">${homeStats()}</div>
+
+    <div class="h2row" style="margin-top:2px">
+      <h3>服务器</h3>
+      <small>${on} 运行中 · 共 ${list.length} 台</small>
     </div>
-    <div class="scrollhint"><i></i>向下滚动</div>
-  </section>
-
-  <section class="act hwrap" id="act-host">
-    <div class="h2row"><h3>这台机器现在</h3><small>整机口径，跟着下面的控制台一起刷新</small></div>
-    <div class="g3">${homeStats()}</div>
-  </section>
-
-  <section class="act hwrap" id="act-servers">
-    <div class="h2row"><h3>我的服务器</h3><small>点卡片进入它自己的控制台</small></div>
     <div class="g3">${homeServers()}</div>
-  </section>
 
-  <section class="act hwrap" id="act-skills">
-    <div class="h2row"><h3>面板能替你干什么</h3><small>点一下直接跳过去</small></div>
-    <div class="tiles">${HOME_TILES.map(([k, ic, tn, td], i) => `
-      <div class="glass tile reveal" style="transition-delay:${i * 50}ms" onclick="switchTab('${k}')">
-        <div class="zoom">
-          <div class="ic">${ic}</div>
-          <div class="tn">${tn}</div>
-          <div class="td">${td}</div>
-        </div>
+    <div class="h2row"><h3>常用</h3><small></small></div>
+    <div class="tiles">${HOME_TILES.map(([k, ic, tn, td]) => `
+      <div class="glass tile reveal" onclick="switchTab('${k}')">
+        <div class="ic">${ic}</div>
+        <div class="tn">${tn}</div>
+        <div class="td">${td}</div>
       </div>`).join('')}</div>
-  </section>
 
-  <div class="hfoot">mcauto · 守护进程${on ? '在跑' : '待命'} · <b>所有数据只在本机</b>，不上传服务器信息</div>`;
+    <div class="hfoot">mcauto ${esc(S.sys && S.sys.version || '')} · 数据仅保存在本机</div>
+  </div>`;
+  $$('#body .srvcard').forEach((e) => e.classList.add('reveal'));
+  revealAll();
 }
 
 async function enterServer(name) {
@@ -3602,4 +3974,90 @@ async function boot() {
   resetTimer();
 }
 boot();
+
+/* ---- 远程连接向导（启动成功后引导：本机隧道 / 公网映射）---- */
+function remoteHelp() {
+  var lines = [
+    '[远程连接] 现在面板只监听 127.0.0.1，只有本机能打开。想让手机或朋友用，二选一。',
+    '',
+    '[方案 A · SSH 隧道] 零配置，不动路由器，推荐',
+    '  1) 需要一台能从外网 SSH 进去的机器（云服务器 / 已开放的 VPS）',
+    '  2) Windows 自带 ssh，命令：',
+    '     ssh -N -L 8413:127.0.0.1:8413 用户名@服务器地址 -p 端口',
+    '  3) 保持这个窗口开着，浏览器打开 http://127.0.0.1:8413/',
+    '  4) 手机在同一局域网时，把 127.0.0.1 换成这台电脑的局域网 IP',
+    '',
+    '[方案 B · 公网端口映射] 外部可直接访问，需配置路由器或云安全组',
+    '  1) 路由器：把外网端口映射到本机 8413（TCP）',
+    '  2) 云服务器：安全组放行 8413（建议仅放行来源 IP）',
+    '  3) 面板改为监听全部网卡：mcauto web --host 0.0.0.0 --port 8413',
+    '  4) 访问 http://<公网IP>:8413/',
+    '',
+    '提示：面板默认无登录密码，公网开放前请确认访问范围。',
+    '详见 GitHub README 的「公网」一节。',
+  ];
+  alert(lines.join('\n'));
+}
+
+(function addRemoteFab() {
+  function mount() {
+    if (document.getElementById('remote-fab')) return;
+    var b = document.createElement('button');
+    b.id = 'remote-fab';
+    b.className = 'btn ghost sm';
+    b.textContent = '远程连接';
+    b.style.cssText = 'position:fixed;right:14px;bottom:52px;z-index:80;opacity:.85';
+    b.onclick = remoteHelp;
+    document.body.appendChild(b);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
+  else setTimeout(mount, 300);
+})();
+
+
+/* ---- 左右抽屉抓手（与原生客户端一致的交互）---- */
+function edgeDrawers() {
+  var app = document.getElementById('app');
+  if (!app || app.dataset.edges) return;
+  app.dataset.edges = '1';
+  ['l', 'r'].forEach(function (side) {
+    var e = document.createElement('div');
+    e.className = 'edge edge-' + side;
+    e.textContent = side === 'l' ? '\u203a' : '\u2039';
+    e.title = side === 'l' ? '服务器列表' : '导航';
+    app.appendChild(e);
+    var drawer = side === 'l' ? app.querySelector('.side') : app.querySelector('.rail');
+    e.addEventListener('mouseenter', function () { app.classList.add('open-' + side); });
+    e.addEventListener('click', function () { app.classList.toggle('open-' + side); });
+    if (drawer) drawer.addEventListener('mouseleave', function () { app.classList.remove('open-' + side); });
+  });
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', edgeDrawers);
+else setTimeout(edgeDrawers, 200);
+
+/* ---- 启动兜底：6 秒还没进主界面就强制拉开，并把 JS 错误显示出来 ---- */
+(function bootFallback() {
+  window.addEventListener('error', function (ev) {
+    try {
+      var d = document.getElementById('boot-err');
+      if (!d) {
+        d = document.createElement('div');
+        d.id = 'boot-err';
+        d.style.cssText = 'position:fixed;left:12px;top:12px;right:12px;z-index:9999;padding:10px 12px;'
+          + 'background:#7c2d12;color:#fff;border-radius:8px;font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap';
+        (document.body || document.documentElement).appendChild(d);
+      }
+      d.textContent = 'JS 错误：' + (ev.message || ev.error) + '  @' + (ev.lineno || '?');
+    } catch (_) {}
+  });
+  setTimeout(function () {
+    var b = document.getElementById('boot');
+    if (b && getComputedStyle(b).display !== 'none') {
+      b.style.display = 'none';
+      var a = document.getElementById('app');
+      if (a) { a.style.display = ''; a.style.visibility = 'visible'; }
+    }
+  }, 6000);
+})();
 """
+
