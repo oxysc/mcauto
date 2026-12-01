@@ -506,7 +506,10 @@ def create_app(
     @app.get("/api/uninstall/plan")
     def api_uninstall_plan(purge_data: bool = False) -> dict[str, Any]:
         """卸载计划：要删哪些目录、多大。"""
-        return uninstall_mod.plan(settings, purge_data=purge_data)
+        try:
+            return uninstall_mod.plan(settings, purge_data=purge_data)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/uninstall")
     def api_uninstall(body: dict | None = None) -> dict[str, Any]:
@@ -515,7 +518,10 @@ def create_app(
         不在这里直接删：Windows 上正在被占用的目录删不掉，脚本要等本进程没了才能动手。
         """
         purge = bool((body or {}).get("purge_data"))
-        script = uninstall_mod.launch(settings, purge_data=purge)
+        try:
+            script = uninstall_mod.launch(settings, purge_data=purge)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"ok": True, "script": str(script), "purge_data": purge}
 
     @app.get("/api/geekbench")
@@ -1254,6 +1260,8 @@ def create_app(
             backup_mod.restore(inst, file)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"ok": True, "file": file}

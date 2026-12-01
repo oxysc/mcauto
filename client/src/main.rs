@@ -18,7 +18,7 @@
 #![deny(unsafe_code)]
 
 
-// 配色与尺寸的单一来源（由 mcauto/shared/theme.json 生成）
+// 配色与尺寸的单一来源：仓库根目录的 shared/theme.json。
 mod theme_gen;
 
 use std::collections::HashMap;
