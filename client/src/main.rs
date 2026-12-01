@@ -17,6 +17,10 @@
 
 #![deny(unsafe_code)]
 
+
+// 配色与尺寸的单一来源（由 mcauto/shared/theme.json 生成）
+mod theme_gen;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -30,7 +34,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rune::tok::{self, type_};
-use rune::{App, AppSpec, CloseResponse, Color, Cx, El, Shadow, TextStyle, Tx, Waker, col, el, row, spacer, text};
+use rune::{App, AppSpec, CloseResponse, Color, Cx, El, Shadow, TextStyle, TextEdit, Tx, Waker, col, el, row, spacer, text, text_input};
 use serde_json::Value;
 
 // ---------------------------------------------------------------- 常量
@@ -43,7 +47,7 @@ const POLL_PAGES: Duration = Duration::from_millis(1500);
 const SHOWN_LINES: usize = 34;
 
 /// 侧栏宽度、顶栏高度这些"手感数字"集中放一处，免得散落。
-const VERSION: &str = "1.22.2";
+const VERSION: &str = "1.22.4";
 
 const SIDEBAR_W: f32 = 236.0;
 const RAIL_W: f32 = 134.0;
@@ -54,17 +58,22 @@ const TOPBAR_H: f32 = 56.0;
 const TABS_H: f32 = 38.0;
 const ROW_H: f32 = 44.0;
 
-const TABS: [(&str, &str); 10] = [
+const TABS: [(&str, &str); 15] = [
+    ("home", "首页"),
     ("console", "控制台"),
     ("pack", "整合包"),
+    ("worlds", "地图"),
     ("players", "玩家"),
     ("plugins", "插件"),
+    ("tunnel", "公网"),
+    ("doctor", "体检"),
     ("tools", "工具"),
     ("host", "托管"),
     ("settings", "设置"),
     ("discover", "发现"),
     ("tasks", "任务"),
     ("info", "信息"),
+    ("palette", "配色"),
 ];
 
 // ---------------------------------------------------------------- 数据
@@ -147,7 +156,7 @@ impl Default for Launch {
             busy: false,
             requested: None,
             stages: Vec::new(),
-            status: "先选一种运行方式，再点「开始开服」".into(),
+            status: "先选择运行方式，再开始部署".into(),
             url: String::new(),
             failed: false,
             tried: false,
@@ -213,6 +222,9 @@ struct State {
     seen_selected: usize,
     seen_tab: usize,
     static_mode: bool,
+    /// 「数据目录」卡里那个手填路径的输入框。放 State 而不是快照里，
+    /// 是因为 TextEdit 要能被 on_edit 原地改，而快照每 1.5 秒就被整个换掉。
+    dd_path: TextEdit,
 }
 
 
@@ -220,6 +232,33 @@ struct State {
 
 /// 每个页签要拉哪些 JSON：(键, 路径模板)。`{name}` 会被换成实例名。
 fn tab_fetches(tab: usize) -> &'static [(&'static str, &'static str)] {
+    // 页签从 10 个扩到 15 个（首页/地图/公网/体检/配色插进来），这里的旧编号整体后移，
+    // 先把新索引映射回旧索引，下面那批 arm 就不用整体重写；新插进来的四页单独给数据。
+    match tab {
+        0 => &[("system", "/api/system")],
+        3 => &[("worlds", "/api/instances/{name}/worlds")],
+        6 => &[("tunnel", "/api/instances/{name}/tunnel")],
+        7 => &[
+            ("diagnose", "/api/instances/{name}/diagnose?public=false"),
+            ("audit", "/api/instances/{name}/startup-audit?tail=400"),
+        ],
+        14 => &[],
+        _ => tab_fetches_legacy(match tab {
+            2 => 1,
+            4 => 2,
+            5 => 3,
+            8 => 4,
+            9 => 5,
+            10 => 6,
+            11 => 7,
+            12 => 8,
+            13 => 9,
+            other => other,
+        }),
+    }
+}
+
+fn tab_fetches_legacy(tab: usize) -> &'static [(&'static str, &'static str)] {
     match tab {
         1 => &[
             ("pack", "/api/instances/{name}/pack"),
@@ -344,6 +383,26 @@ fn n_of(v: &Value, path: &str) -> f64 {
     walk(v, path).and_then(|x| x.as_f64()).unwrap_or(0.0)
 }
 
+/// 依次试几个字段名，返回第一个非空字符串。
+///
+/// 后端换过几次字段名（任务 `title`→`label`、策略 `keep_backups`→`backup_keep`、
+/// 导出包 `name`→`file`、公网 `running`→`alive`），两边版本一旦错开，页面就会
+/// 显示成空白——那比显示"旧字段"更糟。所以这里同时认新旧两个名字。
+fn first_s(v: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        let s = s_of(v, k);
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
+/// 同上，数字版；都缺时返回 None（用来区分"真的是 0"和"没有这个字段"）。
+fn first_n(v: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|k| walk(v, k).and_then(|x| x.as_f64()))
+}
+
 fn arr_of<'a>(v: &'a Value, path: &str) -> &'a [Value] {
     walk(v, path)
         .and_then(|x| x.as_array())
@@ -438,6 +497,9 @@ fn kv(t: &tok::Theme, label: &str, value: String) -> El {
 }
 
 /// 一行「名字 …… 右侧次要信息」（列表项）
+///
+/// 名字那一格必须 `grow + shrink`：只 grow 不 shrink 时，名字一长就把整行撑出卡片，
+/// 右边的点/次要信息被挤到可视区外，不同行看着就"没对齐"。
 fn item(t: &tok::Theme, key: String, name: String, meta: String, dot: Option<bool>) -> El {
     let mut r = row()
         .key(key)
@@ -449,22 +511,26 @@ fn item(t: &tok::Theme, key: String, name: String, meta: String, dot: Option<boo
             text(name)
                 .font(TextStyle::new(13.0, 500.0))
                 .color(t.text)
-                .truncate(),
-        )
-        .child(spacer());
+                .truncate()
+                .grow(1.0)
+                .shrink(),
+        );
     if let Some(on) = dot {
         r = r.child(
-            el()
-                .size(6.0, 6.0)
-                .radius(3.0)
-                .fill(if on { c(0x34, 0xd3, 0x99, 1.0) } else { Color::WHITE.alpha(0.2) }),
+            el().w(8.0).center().child(
+                el()
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(if on { c(0x34, 0xd3, 0x99, 1.0) } else { Color::WHITE.alpha(0.2) }),
+            ),
         );
     }
     if !meta.is_empty() {
         r = r.child(
             text(meta)
                 .font(type_::MONO_CAPTION.mono())
-                .color(t.text_secondary.alpha(0.85)),
+                .color(t.text_secondary.alpha(0.85))
+                .truncate(),
         );
     }
     r
@@ -549,7 +615,7 @@ fn need_server(t: &tok::Theme) -> El {
         "",
         Color::WHITE.alpha(0.3),
         560.0,
-        vec![note(t, "左边列表里点一下服务器名字，这一页才有内容。")],
+        vec![note(t, "从左侧选择一个服务器以查看内容。")],
     )])
 }
 
@@ -656,12 +722,19 @@ fn page_plugins(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
             left.push(empty(t, "plugins/ 是空的。"));
         }
         for (i, x) in list.iter().take(9).enumerate() {
+            // 后端没有 enabled 字段（插件装上就是启用），所以只在明确给了 false 时标"停用"。
+            let enabled = !matches!(x.get("enabled").and_then(|v| v.as_bool()), Some(false));
             left.push(item(
                 t,
                 format!("plugin-{i}"),
                 s_of(x, "name"),
-                format!("{} · {}", s_of(x, "version"), hb(n_of(x, "size"))),
-                Some(walk(x, "enabled").and_then(|v| v.as_bool()).unwrap_or(true)),
+                format!(
+                    "{} · {}{}",
+                    s_of(x, "version"),
+                    hb(n_of(x, "size")),
+                    if enabled { "" } else { " · 停用" }
+                ),
+                Some(enabled),
             ));
         }
     } else {
@@ -699,7 +772,7 @@ fn level_mark(level: &str) -> &'static str {
 }
 
 /// 体检卡：分数 + 错误/警告 + 前几条问题与它们的修法。
-fn card_diagnose(snap: &Shared, t: &tok::Theme, accent: Color, name: &str) -> El {
+fn card_diagnose(snap: &Shared, t: &tok::Theme, accent: Color, name: &str, take: usize, width: f32) -> El {
     let mut rows = vec![];
     match page_of(snap, "diagnose") {
         Some(d) => {
@@ -713,7 +786,7 @@ fn card_diagnose(snap: &Shared, t: &tok::Theme, accent: Color, name: &str) -> El
             if items.is_empty() {
                 rows.push(note(t, "没发现问题。"));
             }
-            for it in items.iter().take(4) {
+            for it in items.iter().take(take) {
                 rows.push(item(
                     t,
                     format!("dg-{}", s_of(it, "id")),
@@ -729,14 +802,14 @@ fn card_diagnose(snap: &Shared, t: &tok::Theme, accent: Color, name: &str) -> El
             let path = format!("/api/instances/{name}/diagnose/fix");
             rows.push(
                 row().gap(8.0).child(
-                    chip("一键修能修的", true, t, accent)
+                    chip("修复可修复项", true, t, accent)
                         .on_press(move |st: &mut State| st.queue_cmd(&path, r#"{"ids":[]}"#, "体检修复")),
                 ),
             );
         }
         None => rows.push(empty(t, "还没拿到体检结果。")),
     }
-    card("tl-diag", t, "体检", "启动 / 连通 / 性能 / 内容", accent, 392.0, rows)
+    card("tl-diag", t, "体检", "启动 / 连通 / 性能 / 内容", accent, width, rows)
 }
 
 /// 启动审计卡：把最近一次启动日志里所有能对上号的问题逐条列出来。
@@ -821,7 +894,7 @@ fn card_geekbench(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
 }
 
 /// 卸载卡：写脚本挂后台，本程序先退，脚本再删。
-fn card_datadir(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
+fn card_datadir(snap: &Shared, st: &State, t: &tok::Theme, accent: Color) -> El {
     let page = snap.pages.get("datadir");
     let cur = page
         .map(|v| s_of(v, "data_dir"))
@@ -832,9 +905,39 @@ fn card_datadir(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
         t,
         "存档、备份、Java、缓存全在这个目录下。换盘走的是「先整个复制过去、再改指向」，中途失败不会丢东西。",
     ));
-    let mut quick = row().w_full().gap(8.0);
+    // 手填路径：D:/E: 只是快捷入口，真正的路径由用户自己敲（UNC、挂载点、移动硬盘都行）。
+    // 输入框独占一行——和按钮挤在一行时按钮会被 flex 压窄，中文标签就溢出来了。
+    rows = rows.child(
+        text_input(&st.dd_path, type_::BODY.lh(20.0))
+            .key("dd-path")
+            .label("数据目录路径")
+            .single_line()
+            .placeholder("手填绝对路径，例如 D:\\mcauto 或 /srv/mcauto", t.text_secondary.alpha(0.55))
+            .w_full()
+            .h(34.0)
+            .padding(8.0)
+            .radius(tok::radius::SM)
+            .fill(Color::WHITE.alpha(0.05))
+            .border(1.0, Color::WHITE.alpha(0.12))
+            .on_edit(|s: &mut State| &mut s.dd_path),
+    );
+    // 点「搬过去」才动数据；输框里空着就什么都不做（面板那边也会 400，但没必要发这一趟）。
+    // 用 chip() 而不是手搓：手搓的按钮文字会被画出重影（同一个 text 既当 label 又当子节点时），
+    // 而 chip() 走的是全项目统一的金属键外观。
+    let go = chip("搬过去", true, t, accent)
+        .key("dd-go")
+        .on_press(|s: &mut State| {
+            let hop = s.dd_path.text.trim().to_string();
+            if hop.is_empty() {
+                return;
+            }
+            let body = format!("{{\"path\":{},\"move\":true}}", json_str(&hop));
+            s.queue_cmd("/api/datadir", &body, "改数据目录");
+        });
+    let mut quick = row().w_full().gap(8.0).center_y().child(go);
+
     for (key, target) in [("dd-d", "D:\\mcauto"), ("dd-e", "E:\\mcauto")] {
-        let body = format!("{{\"path\":\"{}\",\"move\":true}}", target);
+        let body = format!("{{\"path\":{},\"move\":true}}", json_str(target));
         quick = quick.child(
             chip(target, false, t, accent)
                 .key(key)
@@ -848,11 +951,44 @@ fn card_datadir(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
         "set-datadir",
         t,
         "数据目录",
-        "换盘时整包搬过去",
+        "迁移整个数据目录",
         accent,
         392.0,
         vec![rows],
     )
+}
+
+/// 一个小 JSON 字符串字面量：路径里的 `\` 和 `"` 必须转义，否则 POST 体直接坏掉。
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// 数据目录输入框的初值：面板已经起来就把当前目录带出来，没起来就留空让人手填。
+fn datadir_seed() -> String {
+    if static_mode() {
+        return "D:\\mcauto".to_string();
+    }
+    match http_get("/api/datadir") {
+        Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
+            Ok(v) => s_of(&v, "data_dir"),
+            Err(_) => String::new(),
+        },
+        _ => String::new(),
+    }
 }
 
 fn card_uninstall(t: &tok::Theme, accent: Color) -> El {
@@ -871,7 +1007,7 @@ fn card_uninstall(t: &tok::Theme, accent: Color) -> El {
                     .on_press(|st: &mut State| st.queue_cmd("/api/uninstall", r#"{"purge_data":true}"#, "连数据一起删")),
             ),
     ];
-    card("set-un", t, "卸载", "想彻底不玩了再用", accent, 800.0, rows)
+    card("set-un", t, "卸载", "移除程序与数据", accent, 800.0, rows)
 }
 
 fn page_tools(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&Server>) -> El {
@@ -895,7 +1031,7 @@ fn page_tools(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&Serv
             row()
                 .gap(12.0)
                 .w_full()
-                .child(card_diagnose(snap, t, accent, &name))
+                .child(card_diagnose(snap, t, accent, &name, 4, 392.0))
                 .child(card_audit(snap, t, accent)),
         );
         cards.push(card_geekbench(snap, t, accent));
@@ -929,7 +1065,8 @@ fn page_tools(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&Serv
     let mut mem = vec![];
     if let Some(m) = page_of(snap, "memory") {
         mem.push(kv(t, "已用堆", hm(n_of(m, "live.heap_used_mb"))));
-        mem.push(kv(t, "堆上限", hm(n_of(m, "live.heap_max_mb"))));
+        // 后端报的是启动参数里的 -Xmx（xmx_mb），老代码找 heap_max_mb 所以一直是 0。
+        mem.push(kv(t, "堆上限", hm(first_n(m, &["live.xmx_mb", "live.heap_max_mb"]).unwrap_or(0.0))));
         mem.push(kv(t, "进程 RSS", hm(n_of(m, "live.rss_mb"))));
         mem.push(kv(t, "堆模式", s_of(m, "live.mode")));
         for a in arr_of(m, "advice").iter().take(3) {
@@ -949,7 +1086,7 @@ fn page_tools(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&Serv
         row()
             .w_full()
             .gap(12.0)
-            .child(card_diagnose(snap, t, accent, &name))
+            .child(card_diagnose(snap, t, accent, &name, 4, 392.0))
             .child(card_audit(snap, t, accent)),
         card_geekbench(snap, t, accent),
     ])
@@ -984,7 +1121,7 @@ fn page_host(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
         right.push(kv(t, "开机自启", s_of(p, "auto_start")));
         right.push(kv(t, "崩溃重启", s_of(p, "auto_restart")));
         right.push(kv(t, "每小时上限", s_of(p, "restart_burst")));
-        right.push(kv(t, "保留备份", s_of(p, "keep_backups")));
+        right.push(kv(t, "保留备份", first_s(p, &["backup_keep", "keep_backups"])));
     }
     page_root(vec![row()
         .w_full()
@@ -993,7 +1130,7 @@ fn page_host(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
         .child(card("h-backup", t, "备份与策略", "", accent, 404.0, right))])
 }
 
-fn page_settings(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&Server>) -> El {
+fn page_settings(snap: &Shared, st: &State, t: &tok::Theme, accent: Color, server: Option<&Server>) -> El {
     let Some(srv) = server else { return need_server(t) };
     let mut inst = vec![
         kv(t, "实例", srv.name.clone()),
@@ -1002,7 +1139,7 @@ fn page_settings(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&S
         kv(t, "Java", s_of(page_of(snap, "detail").unwrap_or(&Value::Null), "java")),
         kv(t, "目录", s_of(page_of(snap, "detail").unwrap_or(&Value::Null), "path")),
     ];
-    inst.push(note(t, "改了要重启才生效"));
+    inst.push(note(t, "需重启后生效"));
     inst.push(note(t, "堆内存写法：6G / 6144 / 5120M（裸数字按 MB）"));
     let mut props = vec![];
     if let Some(p) = page_of(snap, "props") {
@@ -1064,7 +1201,7 @@ fn page_settings(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&S
         card("st-upd", t, "关于与更新", &format!("v{VERSION}"), accent, 820.0, upd),
         // 数据目录与卸载各自占一整行：并排放两张大卡片会超出内容宽，
         // 右半部分被刻度栏挤出去（用户报的"侧栏挡住主页面"就是这么来的）。
-        row().w_full().child(card_datadir(snap, t, accent)),
+        row().w_full().child(card_datadir(snap, st, t, accent)),
         row().w_full().child(card_uninstall(t, accent)),
     ])
 }
@@ -1087,8 +1224,154 @@ fn page_discover(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
             walk(p, "server_ok").and_then(|v| v.as_bool()),
         ));
     }
-    rows.push(note(t, "在面板的「发现」页可以直接装；这里先只看。"));
+    rows.push(note(t, "可在「发现」页安装；此处仅展示。"));
     page_root(vec![card("dc-list", t, "发现 · 优化向整合包", "Modrinth", accent, 820.0, rows)])
+}
+
+/// 首页：整机状态 + 服务器卡片，和网页版"总览"对齐。
+fn page_home(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
+    let sys = snap.pages.get("system");
+    let mut rows = vec![];
+    if let Some(s) = sys {
+        rows.push(kv(t, "主机", s_of(s, "host")));
+        rows.push(kv(t, "CPU", format!("{} 线程 · {:.0}%", n_of(s, "cpu_count"), n_of(s, "cpu_percent"))));
+        rows.push(kv(
+            t,
+            "内存",
+            format!("{:.1} / {:.1} GB", n_of(s, "mem_used_mb") / 1024.0, n_of(s, "mem_total_mb") / 1024.0),
+        ));
+        rows.push(kv(t, "磁盘可写", hm(n_of(s, "disk.free") / 1048576.0)));
+    } else {
+        rows.push(note(t, "读取主机状态…"));
+    }
+    let mut list = col().w_full();
+    for sv in snap.servers.iter() {
+        list = list.child(item(
+            t,
+            format!("home-{}", sv.name),
+            sv.name.clone(),
+            format!("{} · {} · {}{}", sv.loaders, sv.minecraft, sv.memory,
+                if sv.running { format!(" · 运行中 pid {}", sv.pid.unwrap_or(0)) } else { String::new() }),
+            Some(sv.running),
+        ));
+    }
+    if snap.servers.is_empty() {
+        list = list.child(empty(t, "暂无服务器，从左上角新建"));
+    }
+    page_root(vec![
+        row()
+            .w_full()
+            .gap(12.0)
+            .child(card("home-sys", t, "这台机器", "", accent, 380.0, rows))
+            .child(card("home-list", t, "服务器", "", accent, 392.0, vec![list])),
+    ])
+}
+
+/// 地图：世界列表 + 导出记录（和网页版”地图”页对齐）。
+fn page_worlds(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
+    let Some(w) = snap.pages.get("worlds") else {
+        return page_root(vec![empty(t, "读不到世界信息")]);
+    };
+    let mut rows = vec![kv(t, "主世界", s_of(w, "level_name"))];
+    if let Some(arr) = w.get("worlds").and_then(|v| v.as_array()) {
+        for x in arr.iter().take(6) {
+            rows.push(item(
+                t,
+                format!("w-{}", s_of(x, "name")),
+                s_of(x, "name"),
+                format!("{} · {} 个文件{}", hm(n_of(x, "bytes") / 1048576.0), n_of(x, "files"), if x.get("main").and_then(|v| v.as_bool()).unwrap_or(false) { " · 主世界" } else { "" }),
+                None,
+            ));
+        }
+    }
+    let mut exp = vec![];
+    if let Some(arr) = w.get("exports").and_then(|v| v.as_array()) {
+        for x in arr.iter().take(4) {
+            // 后端给的是 file/bytes（文件名 + 字节数），不是 name/size。
+            let file = first_s(x, &["file", "name"]);
+            let bytes = first_n(x, &["bytes", "size"]).unwrap_or(0.0);
+            exp.push(item(t, format!("e-{file}"), file, hm(bytes / 1048576.0), None));
+        }
+    }
+    if exp.is_empty() {
+        exp.push(note(t, "还没有导出过存档"));
+    }
+    page_root(vec![
+        row()
+            .w_full()
+            .gap(12.0)
+            .child(card("worlds", t, "世界", "", accent, 380.0, rows))
+            .child(card("worlds-exp", t, "导出过的存档", "", accent, 392.0, exp)),
+    ])
+}
+
+/// 公网：当前穿透方案与状态（对齐网页版”公网”页）。
+fn page_tunnel(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
+    let Some(v) = snap.pages.get("tunnel") else {
+        return page_root(vec![empty(t, "读不到公网状态")]);
+    };
+    let kind = s_of(v, "provider");
+    // 后端隧道状态叫 alive（进程还活着），老代码找的是 running，所以永远显示"未运行"。
+    let alive = v
+        .get("alive")
+        .or_else(|| v.get("running"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let addr = s_of(v, "address");
+    let mut rows = vec![
+        kv(t, "方案", if kind.is_empty() { "未开启".into() } else { kind }),
+        kv(t, "状态", if alive { "运行中".into() } else { "未运行".into() }),
+        kv(t, "公网地址", if addr.is_empty() { "—".into() } else { addr }),
+    ];
+    let mut hints = vec![];
+    if !alive {
+        hints.push("未启用穿透。方案与参数在网页版「公网」页配置，此处仅显示状态。");
+    }
+    if hints.is_empty() {
+        hints.push("家用宽带需端口映射；云服务器可直接开放端口。详见网页版「公网」页。");
+    }
+    for h in hints {
+        rows.push(note(t, h));
+    }
+    page_root(vec![card("tunnel", t, "公网穿透", "", accent, 392.0, rows)])
+}
+
+/// 体检：整份诊断清单 + 一键修（把工具页的卡片展开成整页）。
+/// 体检：整页就是工具页那张卡的展开版——同样的一键修，但条目全放出来。
+///
+/// 以前这里是另写一遍的只读清单，结果「体检页能看不能修、工具页能修看不全」，
+/// 现在两处共用 `card_diagnose`，改一处两边都跟着变。
+fn page_doctor(snap: &Shared, t: &tok::Theme, accent: Color, server: Option<&Server>) -> El {
+    let Some(srv) = server else { return need_server(t) };
+    let name = srv.name.clone();
+    let mut cards = vec![card_diagnose(snap, t, accent, &name, 40, 820.0)];
+    // 体检结果是 1.5s 轮询来的，想立刻复查就重打一次 /diagnose。
+    let path = format!("/api/instances/{name}/diagnose");
+    cards.push(
+        row().gap(8.0).child(
+            chip("重新体检", false, t, accent)
+                .key("doc-again")
+                .on_press(move |st: &mut State| st.queue_cmd(&path, "", "重新体检")),
+        ),
+    );
+    page_root(cards)
+}
+
+/// 配色：六套选一个，选中立即全窗口生效。
+fn page_palette(_snap: &Shared, t: &tok::Theme, accent: Color) -> El {
+    let cur = PAL_ID.load(std::sync::atomic::Ordering::Relaxed);
+    let mut rows = vec![];
+    for (i, p) in palettes().iter().enumerate() {
+        rows.push(
+            item(t, format!("pal-{i}"), p.name.to_string(),
+                if i == cur { "当前".into() } else { "应用此配色".into() },
+                Some(i == cur))
+            .on_press(move |_: &mut State| {
+                PAL_ID.store(i, std::sync::atomic::Ordering::Relaxed);
+            }),
+        );
+    }
+    page_root(vec![card("palette", t, "总体配色", "换的是整套：底色 / 面板 / 强调色 / 金属条", accent, 392.0, rows)])
 }
 
 fn page_tasks(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
@@ -1096,14 +1379,35 @@ fn page_tasks(snap: &Shared, t: &tok::Theme, accent: Color) -> El {
     match page_of(snap, "tasks") {
         Some(Value::Array(list)) if !list.is_empty() => {
             for (i, x) in list.iter().take(10).enumerate() {
-                let frac = n_of(x, "percent") / 100.0;
+                let label = first_s(x, &["label", "title"]);
+                let state = s_of(x, "state");
+                // 后端的状态词是 running / ok / error，直接显示太机器味。
+                let zh = match state.as_str() {
+                    "running" => "进行中",
+                    "ok" | "done" => "完成",
+                    "error" | "fail" => "失败",
+                    "" => "排队中",
+                    _ => state.as_str(),
+                };
+                // 后端不报百分比（只有 running/ok/error 三态），所以有就显示、没有就不编。
+                let sub = match first_n(x, &["percent"]) {
+                    Some(p) => format!("{zh} · {p:.0}%"),
+                    None => zh.to_string(),
+                };
                 rows.push(item(
                     t,
                     format!("tk-{i}"),
-                    s_of(x, "title"),
-                    format!("{} · {:.0}%", s_of(x, "state"), frac * 100.0),
-                    Some(s_of(x, "state") == "done"),
+                    if label.is_empty() { "（没有名字的任务）".to_string() } else { label },
+                    sub,
+                    Some(matches!(state.as_str(), "ok" | "done")),
                 ));
+                // 失败原因基本都在 tail 的最后一行，比"失败"两个字有用得多。
+                if state == "error" || state == "fail" {
+                    let tail = s_of(x, "tail");
+                    if let Some(last) = tail.lines().rev().find(|l| !l.trim().is_empty()) {
+                        rows.push(note(t, &format!("↳ {}", last.trim())));
+                    }
+                }
             }
         }
         _ => rows.push(empty(t, "没有正在跑的任务。装整合包、换版本、跑分都会在这里排队。")),
@@ -1833,17 +2137,21 @@ fn palettes() -> [Pal; 6] {
     ]
 }
 
+/// 当前配色索引（0 镜面 / 1 极光 / 2 樱雾 / 3 森野 / 4 琥珀 / 5 石墨）。
+/// 用全局原子量而不是塞进 State：`pal()` 被几十处调用，改签名牵动面太大。
+static PAL_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
 fn pal() -> Pal {
-    let want = std::env::var("MCAUTO_CLIENT_PALETTE").unwrap_or_default();
     let all = palettes();
-    for p in all.iter() {
-        if !want.is_empty() && (p.name == want || want.contains(p.name)) {
+    if let Ok(want) = std::env::var("MCAUTO_CLIENT_PALETTE") {
+        if let Some(p) = all.iter().find(|p| p.name == want || want.contains(p.name)) {
             return *p;
         }
     }
-    // 默认"极光"：紫青对比最稳，也是面板的默认配色
-    all[1]
+    let idx = PAL_ID.load(std::sync::atomic::Ordering::Relaxed).min(all.len() - 1);
+    all[idx]
 }
+
 
 /// 金属渐变：暗 → 高光 → 亮。角度 0 = 从上到下，`std::f32::consts::PI / 2` = 从左到右。
 fn metal_h(pal: &Pal) -> [(f32, Color); 3] {
@@ -1945,6 +2253,9 @@ fn sidebar_inner(s: &State, snap: &Shared, t: &tok::Theme, accent: Color, pal: &
                 .child(
                     col()
                         .grow(1.0)
+                        // 不加 shrink 的话，名字/副标题一长（paper 1.21.11-132 · 1.21.11 · 5G）
+                        // 就把这一列撑到超出侧栏，右侧的状态点被挤出可视区，看着就像「没对齐」。
+                        .shrink()
                         .gap(1.0)
                         .child(
                             text(server.name.clone())
@@ -1959,7 +2270,14 @@ fn sidebar_inner(s: &State, snap: &Shared, t: &tok::Theme, accent: Color, pal: &
                                 .truncate(),
                         ),
                 )
-                .child(status_dot(server.running, t))
+                .child(
+                    // 状态点固定槽位：行内其它内容再长也不挪它，于是所有行的点在一条竖线上。
+                    el()
+                        .w(8.0)
+                        .h(ROW_H)
+                        .center()
+                        .child(status_dot(server.running, t)),
+                )
                 .on_press(move |st: &mut State| {
                     st.selected = index;
                     if let Ok(mut sel) = st.selected_shared().lock() {
@@ -2045,7 +2363,13 @@ fn sidebar_inner(s: &State, snap: &Shared, t: &tok::Theme, accent: Color, pal: &
                 .gap(tok::radius::MD)
                 .center_y()
                 .radius(tok::radius::SM)
-                .on_press(|_s: &mut State| {})
+                .on_press(|s: &mut State| {
+                    // 「新建服务器」= 打开那个跑开服流程的覆盖层，和启动时看到的是同一个。
+                    let mut g = s.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    g.launch.open = true;
+                    g.launch.requested = None;
+                    g.stamp += 1;
+                })
                 .child(
                     el()
                         .size(20.0, 20.0)
@@ -2888,7 +3212,7 @@ fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
                 ),
         )
         .child(
-            text("双击一个 exe 就够了：检查离线包 → 准备 Python → 装依赖 → 装 mcauto → 备 Java → 起面板 → 开面板 → 释放内存")
+            text("检测离线包 → 准备运行时 → 安装依赖 → 部署服务 → 准备 Java → 启动面板")
                 .font(TextStyle::new(12.0, 450.0))
                 .color(t.text_secondary.alpha(0.8))
                 .truncate(),
@@ -2936,7 +3260,7 @@ fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
                 .center_y()
                 .child(
                     text(if l.status.is_empty() {
-                        "选一种来源，然后它会自己开始".to_string()
+                        "选择来源后自动开始".to_string()
                     } else {
                         l.status.clone()
                     })
@@ -2955,6 +3279,36 @@ fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
                         .color(accent.alpha(0.9)),
                 ),
         )
+        // 面板起来之后主动问一句"要不要远程连接"——现在只有 127.0.0.1 能开。
+        .child(if !l.failed {
+            col()
+                .w_full()
+                .gap(6.0)
+                .padding(tok::space::S3)
+                .radius(tok::radius::MD)
+                .continuous_corners()
+                .fill(Color::WHITE.alpha(0.04))
+                .border(1.0, accent.alpha(0.25))
+                .child(
+                    text("面板已经就绪，但现在只有本机能打开。想让手机或朋友连，二选一：")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(t.text_secondary.alpha(0.92)),
+                )
+                .child(
+                    text("A · SSH 隧道（不动路由器）：ssh -N -L 8413:127.0.0.1:8413 用户@服务器 -p 端口")
+                        .font(TextStyle::new(11.5, 500.0).mono())
+                        .color(accent.alpha(0.95))
+                        .truncate(),
+                )
+                .child(
+                    text("B · 公网映射：路由器把 8413/TCP 映射到本机，面板用 --host 0.0.0.0 启动")
+                        .font(TextStyle::new(11.5, 500.0).mono())
+                        .color(t.text_secondary.alpha(0.88))
+                        .truncate(),
+                )
+        } else {
+            el().h(0.0)
+        })
         .child(
             row()
                 .w_full()
@@ -2966,7 +3320,7 @@ fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
                         if snap.launch.failed {
                             "重新开一次"
                         } else if snap.launch.stages.is_empty() {
-                            "开始开服"
+                            "开始部署"
                         } else {
                             "重开一次"
                         },
@@ -2987,7 +3341,7 @@ fn launch_overlay(s: &State, snap: &Shared, t: &tok::Theme, pal: &Pal) -> El {
                     }),
                 )
                 .child(
-                    chip("先不管", false, t, accent).on_press(|s: &mut State| {
+                    chip("稍后", false, t, accent).on_press(|s: &mut State| {
                         let mut g = s.shared.lock().unwrap_or_else(|e| e.into_inner());
                         g.launch.open = false;
                         g.stamp += 1;
@@ -3014,15 +3368,20 @@ fn main_view(s: &State, _: &mut Cx<State>) -> El {
     let accent = pal.accent;
     let server = snap.servers.get(s.selected).cloned();
     let page = match s.tab {
-        1 => page_pack(&snap, &t, accent),
-        2 => page_players(&snap, &t, accent),
-        3 => page_plugins(&snap, &t, accent),
-        4 => page_tools(&snap, &t, accent, server.as_ref()),
-        5 => page_host(&snap, &t, accent),
-        6 => page_settings(&snap, &t, accent, server.as_ref()),
-        7 => page_discover(&snap, &t, accent),
-        8 => page_tasks(&snap, &t, accent),
-        9 => page_info(&snap, &t, accent, server.as_ref()),
+        0 => page_home(&snap, &t, accent),
+        2 => page_pack(&snap, &t, accent),
+        3 => page_worlds(&snap, &t, accent),
+        4 => page_players(&snap, &t, accent),
+        5 => page_plugins(&snap, &t, accent),
+        6 => page_tunnel(&snap, &t, accent),
+        7 => page_doctor(&snap, &t, accent, server.as_ref()),
+        8 => page_tools(&snap, &t, accent, server.as_ref()),
+        9 => page_host(&snap, &t, accent),
+        10 => page_settings(&snap, s, &t, accent, server.as_ref()),
+        11 => page_discover(&snap, &t, accent),
+        12 => page_tasks(&snap, &t, accent),
+        13 => page_info(&snap, &t, accent, server.as_ref()),
+        14 => page_palette(&snap, &t, accent),
         _ => console(&snap, &t),
     };
     // 三层叠出来的"底色"：底色 → 自上而下的渐变 → 顶部一条金属细线。
@@ -3198,7 +3557,7 @@ fn preflight() -> Result<(), String> {
                  常见原因：\n\
                  · 解压到了 C:\\Program Files 这种要管理员权限的地方 → 换到 D:\\ 或用户目录；\n\
                  · 目录设了只读 / 被安全软件锁住；\n\
-                 · 直接从压缩包里双击运行（没有真正解压）。",
+                 · 直接在压缩包内运行（未解压）。",
                 dir.display()
             ));
         }
@@ -3506,6 +3865,10 @@ fn spawn_launch_watch(shared: Arc<Mutex<Shared>>, waker: Waker) {
 }
 
 fn static_mode() -> bool {
+    // 出图/自测：MCAUTO_CLIENT_DEMO=1 也当"静态场景"，灌演示数据、不起轮询线程。
+    if std::env::var("MCAUTO_CLIENT_DEMO").map(|v| v == "1").unwrap_or(false) {
+        return true;
+    }
     std::env::args().any(|a| {
         matches!(
             a.as_str(),
@@ -3626,6 +3989,12 @@ fn main() {
     let focus_for_state = Arc::clone(&focus);
     let spec = AppSpec::<State> {
         setup: Some(move |s: &mut State, waker: Waker| {
+            // 出图/自测用：跳过"先问用哪种方式运行"的覆盖层，直接看主界面。
+            if std::env::var("MCAUTO_CLIENT_NO_LAUNCH").map(|v| v == "1").unwrap_or(false) {
+                let mut guard = s.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.launch.open = false;
+                guard.stamp += 1;
+            }
             if s.static_mode {
                 return;
             }
@@ -3736,6 +4105,7 @@ fn main() {
                 seen_selected: usize::MAX,
                 seen_tab: usize::MAX,
                 static_mode,
+                dd_path: TextEdit::new(&datadir_seed()),
             };
             // 页面轮询线程读的是 State.focus；用 MCAUTO_CLIENT_TAB 直接落到某页时没人点过页签，
             // focus 还停在 (0,0) → 轮询器以为在看控制台，永远不拉数据。这里先对齐。
